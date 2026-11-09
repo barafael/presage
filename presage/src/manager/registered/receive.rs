@@ -11,7 +11,7 @@ use libsignal_service::{
     cipher::SealedSenderDecryptionError,
     content::{sync_message::request::Type as RequestType, Content, ContentBody},
     envelope::Envelope,
-    groups_v2::{GroupsManager, InMemoryCredentialsCache},
+    groups_v2::GroupsManager,
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{AckHandle, Incoming, MessagePipe},
     prelude::ServiceError,
@@ -36,6 +36,7 @@ use super::{
     upsert_group, MessageSender, Registered, RegistrationType, ServiceCipher,
     LONG_TEXT_CONTENT_TYPE,
 };
+use crate::manager::group_credentials::GroupCredentialsCache;
 use crate::manager::Kept;
 use crate::model::messages::Received;
 use crate::store::Store;
@@ -107,7 +108,7 @@ impl<S: Store> Manager<S, Registered> {
 struct Receiver<S: Store> {
     manager: Manager<S, Registered>,
     encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
-    groups_manager: GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: GroupsManager<GroupCredentialsCache>,
     message_sender: MessageSender<S::AciStore>,
     /// Delivery receipts batched while the queued messages are drained.
     ///

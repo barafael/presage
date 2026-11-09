@@ -33,7 +33,7 @@ use libsignal_service::{
         ServiceIdKind, Username,
     },
     provisioning::ProvisioningError,
-    push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{HttpAuthOverride, PushService, ServiceError, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError},
     session_lock::SessionLock,
     sticker_cipher::derive_key,
@@ -285,8 +285,9 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns a clone of a cached push service (with credentials).
     ///
-    /// If no service is yet cached, it will create and cache one.
-    fn identified_push_service(&self) -> PushService {
+    /// If no service is yet cached, it will create and cache one. Public for requests presage
+    /// doesn't make itself, such as asking for a sticker pack's upload forms.
+    pub fn identified_push_service(&self) -> PushService {
         self.state.identified_push_service()
     }
 
@@ -442,6 +443,45 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
+    /// For editing records without decoding them. `None` as for [`Self::storage_service`].
+    pub async fn storage_access(
+        &self,
+    ) -> Result<
+        Option<(
+            libsignal_service::push_service::PushService,
+            libsignal_service::master_key::StorageServiceKey,
+        )>,
+        Error<S::Error>,
+    > {
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        Ok(Some((
+            self.identified_push_service(),
+            StorageServiceKey::from_master_key(&master_key),
+        )))
+    }
+
+    /// `None` until the primary device has sent the account entropy pool.
+    pub async fn storage_service(
+        &self,
+    ) -> Result<Option<libsignal_service::StorageService>, Error<S::Error>> {
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        // The SVR key is the account's master key.
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        let key = StorageServiceKey::from_master_key(&master_key);
+        let service =
+            libsignal_service::StorageService::new(self.identified_push_service(), key).await?;
+        Ok(Some(service))
+    }
+
     async fn account_entropy_pool(&self) -> Result<Option<AccountEntropyPool>, Error<S::Error>> {
         let from_store = self.store().fetch_account_entropy_pool().await?;
 
@@ -575,6 +615,16 @@ impl<S: Store> Manager<S, Registered> {
             .save_profile(aci.into(), profile_key, profile.clone(), Utc::now())
             .await;
         Ok(profile)
+    }
+
+    /// Fetches the profile of `aci` from the server even when a current one is stored, and
+    /// stores it.
+    pub async fn refresh_profile(
+        &mut self,
+        aci: impl Into<Aci>,
+        profile_key: ProfileKey,
+    ) -> Result<Profile, Error<S::Error>> {
+        self.fetch_profile(aci.into(), profile_key).await
     }
 
     /// Updates the user's profile information.

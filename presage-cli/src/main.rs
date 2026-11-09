@@ -721,6 +721,15 @@ async fn receive<S: Store>(
             Received::StickerPackInstalled { pack_id } => {
                 println!("installed sticker pack {}", hex::encode(pack_id))
             }
+            Received::MissedGroupChanges { changes, .. } => {
+                for change in changes {
+                    println!(
+                        "missed a group's revision {}: {} changes",
+                        change.changes.version,
+                        change.changes.changes.len()
+                    )
+                }
+            }
         }
     }
 

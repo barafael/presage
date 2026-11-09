@@ -28,12 +28,13 @@ use libsignal_service::{
     AccountManager,
 };
 use rand::rng;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
+use super::groups::update_group;
 use super::{
     blocked_sync_message, delivery_receipt_timestamp, download_sticker_pack, is_blocked,
     register_pre_keys, save_message, set_account_attributes, sync_from_storage_service,
-    upsert_group, MessageSender, Registered, RegistrationType, ServiceCipher,
+    MessageSender, Registered, RegistrationType, ServiceCipher,
 };
 use crate::manager::group_credentials::GroupCredentialsCache;
 use crate::manager::Kept;
@@ -636,7 +637,7 @@ impl<S: Store> Receiver<S> {
                 Some(GroupContextV2 {
                     master_key: Some(master_key_bytes),
                     revision: Some(revision),
-                    ..
+                    group_change,
                 }),
             ..
         })
@@ -649,7 +650,7 @@ impl<S: Store> Receiver<S> {
                                 Some(GroupContextV2 {
                                     master_key: Some(master_key_bytes),
                                     revision: Some(revision),
-                                    ..
+                                    group_change,
                                 }),
                             ..
                         }),
@@ -662,23 +663,39 @@ impl<S: Store> Receiver<S> {
                 Some(GroupContextV2 {
                     master_key: Some(master_key_bytes),
                     revision: Some(revision),
-                    ..
+                    group_change,
                 }),
             ..
         }) = &content.body
         {
-            // there's two things to implement: the group metadata (fetched from HTTP API)
-            // and the group changes, which are part of the protobuf messages
-            // this means we kinda need our own internal representation of groups inside of presage?
-            if let Ok(Some(group)) = upsert_group(
+            match update_group(
                 &self.manager.store,
                 &mut self.groups_manager,
                 master_key_bytes,
-                revision,
+                *revision,
+                group_change.as_deref(),
             )
             .await
             {
-                trace!(?group, "upserted group");
+                Ok(read) => {
+                    // The message tells of its own change.
+                    let missed: Vec<_> = read
+                        .into_iter()
+                        .filter(|changes| {
+                            group_change.is_none() || changes.changes.version != *revision
+                        })
+                        .collect();
+                    if let (false, Ok(master_key)) = (
+                        missed.is_empty(),
+                        <[u8; 32]>::try_from(master_key_bytes.as_slice()),
+                    ) {
+                        self.pending.push_back(Received::MissedGroupChanges {
+                            master_key,
+                            changes: missed,
+                        });
+                    }
+                }
+                Err(error) => warn!(%error, "failed to update the group"),
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Signal manager and its states
 
 mod confirmation;
+mod group_credentials;
 mod keep;
 mod linking;
 mod registered;
@@ -13,7 +14,7 @@ pub use self::confirmation::Confirmation;
 pub use self::keep::{keep, Kept};
 pub use self::linking::Linking;
 pub use self::registered::{
-    Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
+    GroupEdit, GroupJoin, Registered, RegistrationData, RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
 pub use self::registration::{Registration, RegistrationOptions};
 

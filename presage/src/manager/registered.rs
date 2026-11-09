@@ -16,7 +16,7 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{decrypt_group, GroupsManager},
     messagepipe::ServiceCredentials,
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
@@ -58,6 +58,12 @@ use tokio::sync::Mutex;
 use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
+mod groups;
+
+use self::groups::fetch_group;
+pub use self::groups::{GroupEdit, GroupJoin};
+
+use super::group_credentials::{GroupCredentialsCache, SharedGroupCredentials};
 use super::keep::{keep, Kept};
 use crate::model::contacts::Contact;
 use crate::model::previews;
@@ -97,6 +103,9 @@ pub struct Registered {
     /// Shared by every cipher and sender of this account, and by its clones.
     pub(crate) session_lock: SessionLock,
 
+    /// The account's group credentials, which every groups manager made shares.
+    pub(crate) group_credentials: SharedGroupCredentials,
+
     pub(crate) data: Arc<RegistrationData>,
 }
 
@@ -117,6 +126,7 @@ impl Registered {
             link_preview_client: Default::default(),
             settings: Default::default(),
             session_lock: Default::default(),
+            group_credentials: Default::default(),
             data: Arc::new(data),
         }
     }
@@ -638,11 +648,11 @@ impl<S: Store> Manager<S, Registered> {
 
     async fn groups_manager(
         &self,
-    ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
+    ) -> Result<GroupsManager<GroupCredentialsCache>, Error<S::Error>> {
         let service_configuration = self.state.service_configuration();
         let server_public_params = service_configuration.zkgroup_server_public_params;
 
-        let groups_credentials_cache = InMemoryCredentialsCache::default();
+        let groups_credentials_cache = self.state.group_credentials.cache();
         let groups_manager = GroupsManager::new(
             self.state.data.service_ids.clone(),
             self.identified_push_service(),
@@ -1621,7 +1631,7 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
 async fn sync_from_storage_service<S: Store>(
     store: &mut S,
     push_service: PushService,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     settings: &RwLock<Settings>,
 ) -> Result<(), Error<S::Error>> {
     const READ_CHUNK: usize = 100;
@@ -1754,7 +1764,7 @@ async fn save_contact_record<S: Store>(
 /// Incoming messages keep known groups current, so only unknown ones are fetched.
 async fn save_unknown_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
 ) -> Result<(), Error<S::Error>> {
     let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
@@ -1781,7 +1791,7 @@ async fn save_unknown_group<S: Store>(
 
 async fn upsert_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {
@@ -1799,19 +1809,8 @@ async fn upsert_group<S: Store>(
 
     if upsert_group {
         debug!("fetching and saving group");
-        match groups_manager
-            .fetch_encrypted_group(&mut rand::rng(), master_key_bytes)
-            .await
-        {
-            Ok(encrypted_group) => {
-                let group = decrypt_group(master_key_bytes, encrypted_group)?;
-                if let Err(error) = store.save_group(master_key_bytes.try_into()?, group).await {
-                    error!(%error, "failed to save group");
-                }
-            }
-            Err(error) => {
-                warn!(%error, "failed to fetch encrypted group")
-            }
+        if let Err(error) = fetch_group(store, groups_manager, master_key_bytes.try_into()?).await {
+            warn!(%error, "failed to fetch encrypted group");
         }
     }
 

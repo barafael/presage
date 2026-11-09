@@ -14,7 +14,7 @@ use libsignal_service::session_lock::SessionLock;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
     cipher,
-    configuration::{ServiceConfiguration, SignalServers},
+    configuration::{Endpoint, ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager},
@@ -34,7 +34,7 @@ use libsignal_service::{
         Username,
     },
     provisioning::ProvisioningError,
-    push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{HttpAuthOverride, PushService, ServiceError, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
@@ -255,8 +255,9 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns a clone of a cached push service (with credentials).
     ///
-    /// If no service is yet cached, it will create and cache one.
-    fn identified_push_service(&self) -> PushService {
+    /// If no service is yet cached, it will create and cache one. Public for requests presage
+    /// doesn't make itself, such as asking for a sticker pack's upload forms.
+    pub fn identified_push_service(&self) -> PushService {
         self.state.identified_push_service()
     }
 
@@ -412,6 +413,45 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
+    /// For editing records without decoding them. `None` as for [`Self::storage_service`].
+    pub async fn storage_access(
+        &self,
+    ) -> Result<
+        Option<(
+            libsignal_service::push_service::PushService,
+            libsignal_service::master_key::StorageServiceKey,
+        )>,
+        Error<S::Error>,
+    > {
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        Ok(Some((
+            self.identified_push_service(),
+            StorageServiceKey::from_master_key(&master_key),
+        )))
+    }
+
+    /// `None` until the primary device has sent the account entropy pool.
+    pub async fn storage_service(
+        &self,
+    ) -> Result<Option<libsignal_service::StorageService>, Error<S::Error>> {
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        // The SVR key is the account's master key.
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        let key = StorageServiceKey::from_master_key(&master_key);
+        let service =
+            libsignal_service::StorageService::new(self.identified_push_service(), key).await?;
+        Ok(Some(service))
+    }
+
     async fn account_entropy_pool(&self) -> Result<Option<AccountEntropyPool>, Error<S::Error>> {
         let from_store = self.store().fetch_account_entropy_pool().await?;
 
@@ -513,6 +553,16 @@ impl<S: Store> Manager<S, Registered> {
             .save_profile(aci.into(), profile_key, profile.clone(), Utc::now())
             .await;
         Ok(profile)
+    }
+
+    /// Fetches the profile of `aci` from the server even when a current one is stored, and
+    /// stores it.
+    pub async fn refresh_profile(
+        &mut self,
+        aci: impl Into<Aci>,
+        profile_key: ProfileKey,
+    ) -> Result<Profile, Error<S::Error>> {
+        self.fetch_profile(aci.into(), profile_key).await
     }
 
     /// Updates the user's profile information.
@@ -1617,6 +1667,78 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
         Ok(())
     }
+    /// Waits up to `timeout` for the primary device to upload the history archive; `Ok(None)`
+    /// if it hasn't yet. Keep `timeout` well below the HTTP client's 65 seconds.
+    pub async fn transfer_archive(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<TransferArchive>, Error<S::Error>> {
+        let response = self
+            .identified_push_service()
+            .request(
+                reqwest::Method::GET,
+                Endpoint::service(format!(
+                    "/v1/devices/transfer_archive?timeout={}",
+                    timeout.as_secs().max(1)
+                )),
+                HttpAuthOverride::NoOverride,
+            )?
+            .send()
+            .await
+            .map_err(ServiceError::from)?;
+        match response.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(None),
+            reqwest::StatusCode::OK => {
+                let body = response.bytes().await.map_err(ServiceError::from)?;
+                let archive: TransferArchiveResponse = serde_json::from_slice(&body)?;
+                Ok(Some(archive.into()))
+            }
+            status => Err(ServiceError::UnhandledResponseCode {
+                status,
+                body: response.text().await.unwrap_or_default(),
+            }
+            .into()),
+        }
+    }
+}
+
+/// See [`Manager::transfer_archive`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferArchive {
+    /// Download from `attachments/{key}` on CDN `cdn`.
+    Uploaded { cdn: u32, key: String },
+    /// The user asked to try linking again.
+    RelinkRequested,
+    /// The upload failed and the user chose to continue without history.
+    ContinueWithoutUpload,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TransferArchiveResponse {
+    Uploaded { cdn: u32, key: String },
+    Error { error: TransferArchiveError },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum TransferArchiveError {
+    RelinkRequested,
+    ContinueWithoutUpload,
+}
+
+impl From<TransferArchiveResponse> for TransferArchive {
+    fn from(response: TransferArchiveResponse) -> Self {
+        match response {
+            TransferArchiveResponse::Uploaded { cdn, key } => Self::Uploaded { cdn, key },
+            TransferArchiveResponse::Error {
+                error: TransferArchiveError::RelinkRequested,
+            } => Self::RelinkRequested,
+            TransferArchiveResponse::Error {
+                error: TransferArchiveError::ContinueWithoutUpload,
+            } => Self::ContinueWithoutUpload,
+        }
+    }
 }
 
 // Signal-Android and Signal-iOS drop messages whose body exceeds this.
@@ -2251,4 +2373,34 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_archive_tests {
+    use super::{TransferArchive, TransferArchiveResponse};
+
+    fn parse(json: &str) -> TransferArchive {
+        serde_json::from_str::<TransferArchiveResponse>(json)
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn parses_all_server_responses() {
+        assert_eq!(
+            parse(r#"{"cdn":3,"key":"abc-_123"}"#),
+            TransferArchive::Uploaded {
+                cdn: 3,
+                key: "abc-_123".into()
+            }
+        );
+        assert_eq!(
+            parse(r#"{"error":"RELINK_REQUESTED"}"#),
+            TransferArchive::RelinkRequested
+        );
+        assert_eq!(
+            parse(r#"{"error":"CONTINUE_WITHOUT_UPLOAD"}"#),
+            TransferArchive::ContinueWithoutUpload
+        );
+    }
 }

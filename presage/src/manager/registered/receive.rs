@@ -31,6 +31,7 @@ use super::{
     is_blocked, register_pre_keys, save_message, set_account_attributes, sync_from_storage_service,
     upsert_group, MessageSender, Registered, RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
+use crate::manager::Kept;
 use crate::model::messages::Received;
 use crate::store::Store;
 use crate::{Error, Manager};
@@ -244,23 +245,21 @@ impl<S: Store> Receiver<S> {
             self.queue_delivery_receipt(content.metadata.sender, timestamp);
         }
 
-        let saved = match self.manager.identified_websocket(false).await {
+        let kept = match self.manager.identified_websocket(false).await {
             Ok(mut websocket) => {
-                save_message(
-                    &mut self.manager.store,
-                    &mut websocket,
-                    content.clone(),
-                    None,
-                )
-                .await
+                save_message(&mut self.manager.store, &mut websocket, &content, None).await
             }
             Err(error) => Err(error),
-        };
-        if let Err(error) = saved {
-            error!(%error, "error saving message to store");
         }
+        .unwrap_or_else(|error| {
+            error!(%error, "error saving message to store");
+            Kept::NotStored
+        });
 
-        Some(Received::Content(Box::new(content)))
+        Some(Received::Content {
+            content: Box::new(content),
+            kept,
+        })
     }
 
     async fn handle_sync(&mut self, sync: &SyncMessage) {

@@ -2,14 +2,18 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::str::FromStr;
 
-use futures::{future, Stream, StreamExt};
+use std::collections::VecDeque;
+
+use futures::channel::mpsc;
+use futures::future::{self, Either};
+use futures::{Stream, StreamExt};
 use libsignal_service::{
     cipher::SealedSenderDecryptionError,
     content::{sync_message::request::Type as RequestType, Content, ContentBody},
     envelope::Envelope,
     groups_v2::{GroupsManager, InMemoryCredentialsCache},
     libsignal_account_keys::AccountEntropyPool,
-    messagepipe::{Incoming, MessagePipe},
+    messagepipe::{AckHandle, Incoming, MessagePipe},
     prelude::ServiceError,
     proto::{
         receipt_message,
@@ -18,7 +22,7 @@ use libsignal_service::{
         },
         DataMessage, GroupContextV2, StoryMessage, SyncMessage,
     },
-    protocol::ServiceId,
+    protocol::{DeviceId, ProtocolAddress, PublicKey, ServiceId},
     sender::ContactDetails,
     websocket::{self, SignalWebSocket},
     AccountManager,
@@ -29,7 +33,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::{
     blocked_sync_message, delivery_receipt_timestamp, download_sticker_pack, is_blocked,
     register_pre_keys, save_message, set_account_attributes, sync_from_storage_service,
-    upsert_group, MessageSender, Registered, RegistrationType,
+    upsert_group, MessageSender, Registered, RegistrationType, ServiceCipher,
 };
 use crate::manager::Kept;
 use crate::model::messages::Received;
@@ -110,6 +114,27 @@ struct Receiver<S: Store> {
     pending_delivery_receipts: HashMap<ServiceId, Vec<u64>>,
     pending_delivery_receipts_count: usize,
     queue_empty: bool,
+    trust_roots: Vec<PublicKey>,
+    aci_address: ProtocolAddress,
+    pni_address: ProtocolAddress,
+    /// Decrypted and kept before the receiver stopped, but not handled: handled first.
+    decrypted: VecDeque<(u64, Content)>,
+    /// Told before the next envelope is read.
+    pending: VecDeque<Received>,
+    /// The ids of sticker packs installed elsewhere, once stored in the background.
+    stored_packs: mpsc::UnboundedReceiver<Vec<u8>>,
+    stored_packs_sender: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+/// What an envelope held.
+enum Opened {
+    /// Decrypted, and kept as `id` until handled.
+    Content {
+        id: u64,
+        content: Box<Content>,
+    },
+    Failed(Received),
+    Nothing,
 }
 
 // Same batch size as Signal-Android's `IncomingMessageObserver`.
@@ -120,6 +145,18 @@ impl<S: Store> Receiver<S> {
         manager: Manager<S, Registered>,
         identified_websocket: SignalWebSocket<websocket::Identified>,
     ) -> Result<Self, Error<S::Error>> {
+        let (stored_packs_sender, stored_packs) = mpsc::unbounded();
+        let device_id = manager.state.device_id();
+        let service_ids = &manager.state.data.service_ids;
+        let decrypted = manager
+            .store
+            .decrypted()
+            .await
+            .unwrap_or_else(|error| {
+                error!(%error, "failed to load the messages decrypted and not handled");
+                Vec::new()
+            })
+            .into();
         Ok(Self {
             encrypted_messages: Box::pin(MessagePipe::from_socket(identified_websocket).stream()),
             groups_manager: Box::pin(manager.groups_manager()).await?,
@@ -127,6 +164,16 @@ impl<S: Store> Receiver<S> {
             pending_delivery_receipts: HashMap::new(),
             pending_delivery_receipts_count: 0,
             queue_empty: false,
+            trust_roots: manager
+                .state
+                .service_configuration()
+                .unidentified_sender_trust_roots,
+            aci_address: ProtocolAddress::new(service_ids.aci().service_id_string(), device_id),
+            pni_address: ProtocolAddress::new(service_ids.pni().service_id_string(), device_id),
+            decrypted,
+            pending: VecDeque::new(),
+            stored_packs,
+            stored_packs_sender,
             manager,
         })
     }
@@ -134,11 +181,41 @@ impl<S: Store> Receiver<S> {
     /// The next thing to tell the client, `None` once the message pipe has ended.
     async fn next(&mut self) -> Option<Received> {
         loop {
-            match self.encrypted_messages.next().await {
+            if let Some(received) = self.pending.pop_front() {
+                return Some(received);
+            }
+            if let Some((id, content)) = self.decrypted.pop_front() {
+                debug!(
+                    id,
+                    "handling a message decrypted before the receiver stopped"
+                );
+                let received = self.handle_content(content).await;
+                self.handled(id).await;
+                self.pending.extend(received);
+                continue;
+            }
+            let incoming = match future::select(
+                self.stored_packs.next(),
+                self.encrypted_messages.next(),
+            )
+            .await
+            {
+                Either::Left((Some(pack_id), _)) => {
+                    return Some(Received::StickerPackInstalled { pack_id })
+                }
+                Either::Left((None, incoming)) => incoming.await,
+                Either::Right((incoming, _)) => incoming,
+            };
+            match incoming {
                 Some(Ok(Incoming::Envelope { envelope, ack })) => {
-                    ack.ack();
-                    if let Some(received) = self.handle_envelope(envelope).await {
-                        return Some(received);
+                    match self.open(envelope, ack).await {
+                        Opened::Content { id, content } => {
+                            let received = self.handle_content(*content).await;
+                            self.handled(id).await;
+                            self.pending.extend(received);
+                        }
+                        Opened::Failed(received) => self.pending.push_back(received),
+                        Opened::Nothing => {}
                     }
                 }
                 Some(Ok(Incoming::QueueEmpty)) => return Some(self.handle_queue_empty().await),
@@ -150,50 +227,99 @@ impl<S: Store> Receiver<S> {
         }
     }
 
-    async fn handle_envelope(&mut self, envelope: Envelope) -> Option<Received> {
-        let opened = match envelope.parse_destination_service_id() {
+    /// Decrypts `envelope` in one session step and one store transaction, which also keeps what
+    /// it held, and acknowledges it once committed. A receiver stopping before that leaves the
+    /// envelope unacknowledged and the session as it was, to decrypt it again when it comes again.
+    async fn open(&mut self, envelope: Envelope, ack: AckHandle) -> Opened {
+        let source = envelope.parse_source_service_id();
+        let source_device = envelope.source_device_id();
+        let timestamp = envelope.client_timestamp();
+        let destination = envelope.parse_destination_service_id();
+        match destination {
             None => {
                 warn!("Message has no destination service ID, dropping.");
-                return None;
+                ack.ack();
+                return Opened::Nothing;
             }
-            Some(ServiceId::Aci(_)) => {
-                self.manager
-                    .new_service_cipher_aci()
-                    .open_envelope(envelope, &mut rng())
-                    .await
+            Some(ServiceId::Pni(pni))
+                if pni == self.manager.state.data.service_ids.pni() && source.is_none() =>
+            {
+                warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                ack.ack();
+                return Opened::Nothing;
             }
-            Some(ServiceId::Pni(pni)) => {
-                if pni == self.manager.state.data.service_ids.pni()
-                    && envelope.parse_source_service_id().is_none()
-                {
-                    warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
-                    return None;
-                }
-                self.manager
-                    .new_service_cipher_pni()
-                    .open_envelope(envelope, &mut rng())
-                    .await
+            Some(_) => {}
+        }
+
+        let session_lock = self.manager.state.session_lock.clone();
+        let step = session_lock.step().await;
+        let mut transaction = match self.manager.store.transaction().await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                error!(%error, "failed to begin a transaction; the envelope comes again");
+                return Opened::Nothing;
             }
         };
+        // These ciphers take no lock of their own: this step holds the shared one.
+        let opened = match destination {
+            Some(ServiceId::Pni(_)) => {
+                ServiceCipher::new(
+                    transaction.pni_protocol_store(),
+                    self.trust_roots.clone(),
+                    self.pni_address.clone(),
+                )
+                .open_envelope(envelope, &mut rng())
+                .await
+            }
+            _ => {
+                ServiceCipher::new(
+                    transaction.aci_protocol_store(),
+                    self.trust_roots.clone(),
+                    self.aci_address.clone(),
+                )
+                .open_envelope(envelope, &mut rng())
+                .await
+            }
+        };
+        let opened = match opened {
+            Ok(Some(content)) => match transaction.keep_decrypted(&content).await {
+                Ok(id) => Ok(Some((id, content))),
+                Err(error) => {
+                    error!(%error, "failed to keep a decrypted message; the envelope comes again");
+                    return Opened::Nothing;
+                }
+            },
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = transaction.commit().await {
+            error!(%error, "failed to commit a decrypted message; the envelope comes again");
+            return Opened::Nothing;
+        }
+        drop(step);
+        ack.ack();
+
         match opened {
-            Ok(Some(content)) => self.handle_content(content).await,
+            Ok(Some((id, content))) => Opened::Content {
+                id,
+                content: Box::new(content),
+            },
             Ok(None) => {
                 debug!("empty envelope, message will be skipped!");
-                None
+                Opened::Nothing
             }
             Err(error) => {
                 error!(%error, "error opening envelope, message will be skipped!");
-                if let ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError {
-                    sender: Some(sender),
-                    ..
-                }) = &error
-                {
-                    if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
-                        return Some(Received::DecryptionError(sender));
-                    }
-                }
-                None
+                decryption_error(error, source, source_device, timestamp)
+                    .map_or(Opened::Nothing, Opened::Failed)
             }
+        }
+    }
+
+    /// Forgets the decrypted content `id`, now handled.
+    async fn handled(&mut self, id: u64) {
+        if let Err(error) = self.manager.store.handled(id).await {
+            error!(%error, "failed to forget a handled message; it is handled again at the next start");
         }
     }
 
@@ -209,12 +335,18 @@ impl<S: Store> Receiver<S> {
             }
         }
 
-        if let ContentBody::DecryptionErrorMessage(e) = &content.body {
-            error!(
-                error = ?e,
-                "got error decrypting a message"
+        if let ContentBody::DecryptionErrorMessage(message) = content.body {
+            warn!(
+                sender = %content.metadata.sender.service_id_string(),
+                device = %content.metadata.sender_device,
+                timestamp = message.timestamp,
+                "a device of theirs failed to decrypt a message of ours"
             );
-            return Some(Received::DecryptionError(content.metadata.sender));
+            return Some(Received::RetryReceipt {
+                sender: content.metadata.sender,
+                sender_device: content.metadata.sender_device,
+                message,
+            });
         }
 
         if let ContentBody::SynchronizeMessage(sync) = &content.body {
@@ -387,6 +519,7 @@ impl<S: Store> Receiver<S> {
                     }
                 };
                 let operation = operation.clone();
+                let stored = self.stored_packs_sender.clone();
 
                 // download stickers in the background
                 tokio::spawn(async move {
@@ -396,6 +529,8 @@ impl<S: Store> Receiver<S> {
                                 "downloaded sticker pack: {} made by {}",
                                 sticker_pack.manifest.title, sticker_pack.manifest.author
                             );
+                            // Fails only once the stream is gone.
+                            let _ = stored.unbounded_send(operation.pack_id().to_vec());
                         }
                         Err(error) => error!(
                             %error,
@@ -614,4 +749,34 @@ impl<S: Store> Receiver<S> {
         debug!("reconnected identified websocket");
         Ok(())
     }
+}
+
+/// Who failed to decrypt with which error, if that is known: a sealed sender once their
+/// certificate checked out, an unsealed one from the envelope.
+fn decryption_error(
+    error: ServiceError,
+    source: Option<ServiceId>,
+    source_device: u32,
+    timestamp: u64,
+) -> Option<Received> {
+    let (sender, sender_device, error) = match error {
+        ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError {
+            sender: Some(sender),
+            inner,
+        }) => (
+            ServiceId::parse_from_service_id_string(sender.name())?,
+            sender.device_id(),
+            inner,
+        ),
+        ServiceError::SignalProtocolError(error) => {
+            (source?, DeviceId::try_from(source_device).ok()?, error)
+        }
+        _ => return None,
+    };
+    Some(Received::DecryptionError {
+        sender,
+        sender_device,
+        timestamp,
+        error,
+    })
 }

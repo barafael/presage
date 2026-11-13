@@ -22,7 +22,7 @@ use libsignal_service::{
         },
         DataMessage, GroupContextV2, StoryMessage, SyncMessage,
     },
-    protocol::{DeviceId, ProtocolAddress, PublicKey, ServiceId},
+    protocol::{DeviceId, ProtocolAddress, PublicKey, ServiceId, ServiceIdKind},
     sender::ContactDetails,
     websocket::{self, SignalWebSocket},
     AccountManager,
@@ -333,6 +333,32 @@ impl<S: Store> Receiver<S> {
         }
     }
 
+    /// Someone who wrote to our PNI gets our PNI signature with what we send, until their
+    /// delivery receipt says they took a message from our ACI, as Signal-Desktop does.
+    fn note_pni_signature(&self, content: &Content) {
+        let sender = content.metadata.sender;
+        if sender.kind() != ServiceIdKind::Aci {
+            return;
+        }
+        let to_our_pni = content.metadata.destination.kind() == ServiceIdKind::Pni;
+        let delivered = matches!(
+            &content.body,
+            ContentBody::ReceiptMessage(receipt)
+                if receipt.r#type() == receipt_message::Type::Delivery
+        );
+        let mut to = self
+            .manager
+            .state
+            .pni_signature_to
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if to_our_pni && !delivered {
+            to.insert(sender);
+        } else if delivered {
+            to.remove(&sender);
+        }
+    }
+
     /// Forgets the decrypted content `id`, now handled.
     async fn handled(&mut self, id: u64) {
         if let Err(error) = self.manager.store.handled(id).await {
@@ -351,6 +377,8 @@ impl<S: Store> Receiver<S> {
                 warn!(%error, "failed to check blocked state")
             }
         }
+
+        self.note_pni_signature(&content);
 
         if let ContentBody::DecryptionErrorMessage(message) = content.body {
             warn!(

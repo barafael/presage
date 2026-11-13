@@ -773,7 +773,6 @@ impl<S: Store> Manager<S, Registered> {
                 return None;
             }
         };
-        let story = matches!(content_body, ContentBody::StoryMessage(_));
         for _ in 0..ATTEMPTS {
             let shared = self.store.sender_key_shared(distribution_id).await.ok()?;
             for (recipient, access) in &recipients {
@@ -796,7 +795,7 @@ impl<S: Store> Manager<S, Registered> {
                         Some(access),
                         &distribution,
                         now,
-                        true,
+                        content_body.urgent(),
                     )
                     .await
                 {
@@ -832,8 +831,8 @@ impl<S: Store> Manager<S, Registered> {
                     &recipients,
                     content_body,
                     timestamp,
-                    false,
-                    !story,
+                    matches!(content_body, ContentBody::TypingMessage(_)),
+                    content_body.urgent(),
                 )
                 .await
             {

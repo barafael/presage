@@ -1528,10 +1528,11 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns how this client was registered, either as a primary or secondary device.
     pub fn registration_type(&self) -> RegistrationType {
-        if self.state.data.device_name.is_some() {
-            RegistrationType::Secondary
-        } else {
+        // The primary is device 1; a linked device may have no name stored.
+        if self.device_id() == *DEFAULT_DEVICE_ID {
             RegistrationType::Primary
+        } else {
+            RegistrationType::Secondary
         }
     }
 
@@ -2241,11 +2242,34 @@ async fn upsert_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// The capabilities presage has, on any device.
+fn capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        storage: true,
+        transfer: false,
+        attachment_backfill: false,
+        spqr: true,
+        profiles_v2: false,
+        username_change_sync_message: true,
+    }
+}
+
 async fn set_account_attributes<S: Store>(
     account_manager: &mut AccountManager,
     store: &S,
     data: &RegistrationData,
+    registration_type: RegistrationType,
 ) -> Result<(), Error<S::Error>> {
+    // The attributes also set the account's registration lock, discoverability and access
+    // key, which are the primary's to set; Signal-Desktop, linked, sends only its capabilities.
+    if registration_type == RegistrationType::Secondary {
+        trace!("setting device capabilities");
+        account_manager
+            .set_device_capabilities(&capabilities())
+            .await?;
+        return Ok(());
+    }
+
     trace!("setting account attributes");
 
     let pni_registration_id = data.pni_registration_id.ok_or(Error::RelinkNecessary)?;
@@ -2271,14 +2295,7 @@ async fn set_account_attributes<S: Store>(
             registration_lock: None,
             unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
             unrestricted_unidentified_access: false,
-            capabilities: Some(DeviceCapabilities {
-                storage: true,
-                transfer: false,
-                attachment_backfill: false,
-                spqr: true,
-                profiles_v2: false,
-                username_change_sync_message: true,
-            }),
+            capabilities: Some(capabilities()),
             discoverable_by_phone_number: true,
             recovery_password: None,
             video: false,

@@ -64,6 +64,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let store_inner = self.store.clone();
         let registration_data_inner = self.registration_data().clone();
+        let registration_type = self.registration_type();
 
         // We make a task to update the account attributes and refresh pre keys as needed that will
         // only yield a value if one of the two operations fail (stop signal).
@@ -71,9 +72,13 @@ impl<S: Store> Manager<S, Registered> {
         // This is necessary because in this context, we can't do the classic tokio::spawn with a
         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
         let refresh_registration_task = async move {
-            if let Err(error) =
-                set_account_attributes(&mut account_manager, &store_inner, &registration_data_inner)
-                    .await
+            if let Err(error) = set_account_attributes(
+                &mut account_manager,
+                &store_inner,
+                &registration_data_inner,
+                registration_type,
+            )
+            .await
             {
                 error!(%error, "failed to set account attributes, this is problematic and should never happen!");
             }
@@ -380,7 +385,12 @@ impl<S: Store> Receiver<S> {
 
     async fn handle_sync(&mut self, sync: &SyncMessage) {
         if let Some(SyncContent::Request(request)) = &sync.content {
-            self.handle_sync_request(request).await;
+            // Only the primary answers, as with Signal's apps: the answer reaches every device.
+            if self.manager.registration_type() == RegistrationType::Primary {
+                self.handle_sync_request(request).await;
+            } else {
+                debug!(type = ?request.r#type(), "a linked device leaves sync requests to the primary");
+            }
         }
 
         for operation in &sync.sticker_pack_operation {

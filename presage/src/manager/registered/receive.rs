@@ -151,6 +151,10 @@ enum Opened {
 // Same batch size as Signal-Android's `IncomingMessageObserver`.
 const DELIVERY_RECEIPT_BATCH_SIZE: usize = 30;
 
+/// How often a message decrypted before the receiver stopped is tried again, at a start each,
+/// before it is given up: its handling may be what stopped the receiver.
+const KEPT_TRIES: u32 = 5;
+
 impl<S: Store> Receiver<S> {
     async fn new(
         manager: Manager<S, Registered>,
@@ -200,15 +204,31 @@ impl<S: Store> Receiver<S> {
                 self.handled(id).await;
             }
             if let Some((id, content)) = self.decrypted.pop_front() {
-                debug!(
-                    id,
-                    "handling a message decrypted before the receiver stopped"
-                );
-                // Forgotten first: this is its second try, and if handling it is what
-                // stopped the receiver, a third would stop it again at every start.
-                self.handled(id).await;
+                // Tried again at each start until it is handled: a receiver may stop again
+                // before it is done, as presage-cli does after each command, and a message
+                // forgotten before then is lost. One whose handling stops the receiver itself
+                // is given up after a few tries, or it would stop it at every start.
+                match self.manager.store.tried(id).await {
+                    Ok(tries) if tries > KEPT_TRIES => {
+                        warn!(
+                            id,
+                            tries, "giving up on a message decrypted before the receiver stopped"
+                        );
+                        self.handled(id).await;
+                        continue;
+                    }
+                    Ok(tries) => debug!(
+                        id,
+                        tries, "handling a message decrypted before the receiver stopped"
+                    ),
+                    Err(error) => {
+                        error!(%error, "failed to count a try at a kept message; handling it")
+                    }
+                }
                 let received = self.handle_content(content).await;
                 self.pending.extend(received);
+                // Forgotten once the consumer asks for the next, as one just decrypted.
+                self.owed = Some(id);
                 continue;
             }
             let incoming = match future::select(

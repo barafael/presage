@@ -79,6 +79,8 @@ use libsignal_service::StorageService;
 
 mod receive;
 
+pub use self::receive::ReceiveOptions;
+
 // Signal-Android refetches profiles that are older than a day.
 const PROFILE_MAX_AGE: TimeDelta = TimeDelta::days(1);
 

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use futures::channel::mpsc;
 use futures::future::{self, Either};
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use libsignal_service::{
     cipher::SealedSenderDecryptionError,
     content::{sync_message::request::Type as RequestType, Content, ContentBody},
@@ -143,7 +143,9 @@ impl<S: Store> Manager<S, Registered> {
     }
 }
 
-/// Decrypts, handles and stores what the message pipe brings, one envelope at a time.
+/// Decrypts, handles and stores what the message pipe brings: the envelopes already there, up
+/// to [`OPEN_BATCH`] of them, decrypted in one session step and one store transaction, then
+/// handled one at a time.
 struct Receiver<S: Store> {
     manager: Manager<S, Registered>,
     encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
@@ -162,12 +164,21 @@ struct Receiver<S: Store> {
     pni_address: ProtocolAddress,
     /// Decrypted and kept before the receiver stopped, but not handled: handled first.
     decrypted: VecDeque<(u64, Content)>,
+    /// Opened in the last batch, in the order the envelopes came, and not handled yet.
+    opened: VecDeque<Opened>,
+    /// What the pipe brought after the last batch: read, not taken into it (the queue drained,
+    /// an error, the pipe's end).
+    peeked: Option<Option<Result<Incoming, ServiceError>>>,
     /// Told before the next envelope is read.
     pending: VecDeque<Received>,
-    /// The kept content `pending` came from: forgotten once the consumer, having taken all of
+    /// The kept content `pending` came from: handled once the consumer, having taken all of
     /// it, asks for more. A consumer that stops before (a crash, a quit while catching up) gets
     /// it again at the next start, with whatever it hadn't done about it yet.
     owed: Option<u64>,
+    /// Kept contents handled, to forget: with the next batch's transaction, or in one of their
+    /// own before the receiver waits for the pipe. One a stop catches here is handled again at
+    /// the next start, as one the consumer stopped in is.
+    forget: Vec<u64>,
     /// The ids of sticker packs installed elsewhere, once stored in the background.
     stored_packs: mpsc::UnboundedReceiver<Vec<u8>>,
     stored_packs_sender: mpsc::UnboundedSender<Vec<u8>>,
@@ -186,6 +197,10 @@ enum Opened {
 
 // Same batch size as Signal-Android's `IncomingMessageObserver`.
 const DELIVERY_RECEIPT_BATCH_SIZE: usize = 30;
+
+/// Envelopes decrypted in one transaction at most, as Signal-Desktop's `MessageReceiver`
+/// (`decryptAndCacheBatcher`). Only those already received are taken, so none waits for more.
+const OPEN_BATCH: usize = 30;
 
 /// How often a message decrypted before the receiver stopped is tried again, at a start each,
 /// before it is given up: its handling may be what stopped the receiver.
@@ -224,8 +239,11 @@ impl<S: Store> Receiver<S> {
             aci_address: ProtocolAddress::new(service_ids.aci().service_id_string(), device_id),
             pni_address: ProtocolAddress::new(service_ids.pni().service_id_string(), device_id),
             decrypted,
+            opened: VecDeque::new(),
+            peeked: None,
             pending: VecDeque::new(),
             owed: None,
+            forget: Vec::new(),
             stored_packs,
             stored_packs_sender,
             manager,
@@ -239,7 +257,7 @@ impl<S: Store> Receiver<S> {
                 return Some(received);
             }
             if let Some(id) = self.owed.take() {
-                self.handled(id).await;
+                self.forget.push(id);
             }
             if let Some((id, content)) = self.decrypted.pop_front() {
                 // Tried again at each start until it is handled: a receiver may stop again
@@ -252,7 +270,7 @@ impl<S: Store> Receiver<S> {
                             id,
                             tries, "giving up on a message decrypted before the receiver stopped"
                         );
-                        self.handled(id).await;
+                        self.forget.push(id);
                         continue;
                     }
                     Ok(tries) => debug!(
@@ -269,31 +287,62 @@ impl<S: Store> Receiver<S> {
                 self.owed = Some(id);
                 continue;
             }
-            let incoming = match future::select(
-                self.stored_packs.next(),
-                self.encrypted_messages.next(),
-            )
-            .await
-            {
-                Either::Left((Some(pack_id), _)) => {
-                    return Some(Received::StickerPackInstalled { pack_id })
+            if let Some(opened) = self.opened.pop_front() {
+                match opened {
+                    Opened::Content { id, content } => {
+                        let received = self.handle_content(*content).await;
+                        self.pending.extend(received);
+                        self.owed = Some(id);
+                    }
+                    Opened::Failed(received) => self.pending.push_back(received),
+                    Opened::Nothing => {}
                 }
-                Either::Left((None, incoming)) => incoming.await,
-                Either::Right((incoming, _)) => incoming,
+                continue;
+            }
+            let incoming = match self.peeked.take() {
+                Some(incoming) => incoming,
+                None => match self.encrypted_messages.next().now_or_never() {
+                    Some(incoming) => incoming,
+                    None => {
+                        // Nothing to do until the pipe brings something: what was handled
+                        // needn't wait for the next batch to be forgotten.
+                        self.forget_handled().await;
+                        match future::select(
+                            self.stored_packs.next(),
+                            self.encrypted_messages.next(),
+                        )
+                        .await
+                        {
+                            Either::Left((Some(pack_id), _)) => {
+                                return Some(Received::StickerPackInstalled { pack_id })
+                            }
+                            Either::Left((None, incoming)) => incoming.await,
+                            Either::Right((incoming, _)) => incoming,
+                        }
+                    }
+                },
             };
             match incoming {
                 Some(Ok(Incoming::Envelope { envelope, ack })) => {
-                    match self.open(envelope, ack).await {
-                        Opened::Content { id, content } => {
-                            let received = self.handle_content(*content).await;
-                            self.pending.extend(received);
-                            self.owed = Some(id);
+                    let mut batch = vec![(envelope, ack)];
+                    while batch.len() < OPEN_BATCH {
+                        match self.encrypted_messages.next().now_or_never() {
+                            Some(Some(Ok(Incoming::Envelope { envelope, ack }))) => {
+                                batch.push((envelope, ack))
+                            }
+                            Some(other) => {
+                                self.peeked = Some(other);
+                                break;
+                            }
+                            None => break,
                         }
-                        Opened::Failed(received) => self.pending.push_back(received),
-                        Opened::Nothing => {}
                     }
+                    self.open(batch).await;
                 }
-                Some(Ok(Incoming::QueueEmpty)) => return Some(self.handle_queue_empty().await),
+                Some(Ok(Incoming::QueueEmpty)) => {
+                    self.forget_handled().await;
+                    return Some(self.handle_queue_empty().await);
+                }
                 Some(Err(error)) => {
                     error!(%error, "unexpected error in message receiving loop")
                 }
@@ -302,91 +351,125 @@ impl<S: Store> Receiver<S> {
         }
     }
 
-    /// Decrypts `envelope` in one session step and one store transaction, which also keeps what
-    /// it held, and acknowledges it once committed. A receiver stopping before that leaves the
-    /// envelope unacknowledged and the session as it was, to decrypt it again when it comes again.
-    async fn open(&mut self, envelope: Envelope, ack: AckHandle) -> Opened {
-        let source = envelope.parse_source_service_id();
-        let source_device = envelope.source_device_id();
-        let timestamp = envelope.client_timestamp();
-        let destination = envelope.parse_destination_service_id();
-        match destination {
-            None => {
-                warn!("Message has no destination service ID, dropping.");
-                ack.ack();
-                return Opened::Nothing;
-            }
-            Some(ServiceId::Pni(pni))
-                if pni == self.manager.state.data.service_ids.pni() && source.is_none() =>
-            {
-                warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
-                ack.ack();
-                return Opened::Nothing;
-            }
-            Some(_) => {}
-        }
-
+    /// Decrypts `batch` in one session step and one store transaction, which also keeps what
+    /// each envelope held and forgets what was handled since the last, and acknowledges the
+    /// envelopes once committed: what they held goes to `opened`, in order. A receiver stopping
+    /// before, or a store that fails, leaves them unacknowledged and the sessions as they were,
+    /// to decrypt them again when they come again.
+    async fn open(&mut self, batch: Vec<(Envelope, AckHandle)>) {
+        let count = batch.len();
         let session_lock = self.manager.state.session_lock.clone();
         let step = session_lock.step().await;
         let mut transaction = match self.manager.store.transaction().await {
             Ok(transaction) => transaction,
             Err(error) => {
-                error!(%error, "failed to begin a transaction; the envelope comes again");
-                return Opened::Nothing;
+                error!(%error, count, "failed to begin a transaction; the envelopes come again");
+                return;
             }
         };
-        // These ciphers take no lock of their own: this step holds the shared one.
-        let opened = match destination {
-            Some(ServiceId::Pni(_)) => {
-                ServiceCipher::new(
-                    transaction.pni_protocol_store(),
-                    self.trust_roots.clone(),
-                    self.pni_address.clone(),
-                )
-                .open_envelope(envelope, &mut rng())
-                .await
+        for &id in &self.forget {
+            if let Err(error) = transaction.handled(id).await {
+                error!(%error, count, "failed to forget a handled message; the envelopes come again");
+                return;
             }
-            _ => {
-                ServiceCipher::new(
-                    transaction.aci_protocol_store(),
-                    self.trust_roots.clone(),
-                    self.aci_address.clone(),
-                )
-                .open_envelope(envelope, &mut rng())
-                .await
-            }
-        };
-        let opened = match opened {
-            Ok(Some(content)) => match transaction.keep_decrypted(&content).await {
-                Ok(id) => Ok(Some((id, content))),
-                Err(error) => {
-                    error!(%error, "failed to keep a decrypted message; the envelope comes again");
-                    return Opened::Nothing;
+        }
+        let mut opened = Vec::with_capacity(count);
+        let mut acks = Vec::with_capacity(count);
+        for (envelope, ack) in batch {
+            let source = envelope.parse_source_service_id();
+            let source_device = envelope.source_device_id();
+            let timestamp = envelope.client_timestamp();
+            let destination = envelope.parse_destination_service_id();
+            match destination {
+                None => {
+                    warn!("Message has no destination service ID, dropping.");
+                    acks.push(ack);
+                    continue;
                 }
-            },
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
+                Some(ServiceId::Pni(pni))
+                    if pni == self.manager.state.data.service_ids.pni() && source.is_none() =>
+                {
+                    warn!("Got a sealed sender message to our PNI? Invalid message, ignoring.");
+                    acks.push(ack);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            // These ciphers take no lock of their own: this step holds the shared one. Each
+            // envelope sees the sessions as the ones before it in the batch left them.
+            let decrypted = match destination {
+                Some(ServiceId::Pni(_)) => {
+                    ServiceCipher::new(
+                        transaction.pni_protocol_store(),
+                        self.trust_roots.clone(),
+                        self.pni_address.clone(),
+                    )
+                    .open_envelope(envelope, &mut rng())
+                    .await
+                }
+                _ => {
+                    ServiceCipher::new(
+                        transaction.aci_protocol_store(),
+                        self.trust_roots.clone(),
+                        self.aci_address.clone(),
+                    )
+                    .open_envelope(envelope, &mut rng())
+                    .await
+                }
+            };
+            match decrypted {
+                Ok(Some(content)) => match transaction.keep_decrypted(&content).await {
+                    Ok(id) => opened.push(Opened::Content {
+                        id,
+                        content: Box::new(content),
+                    }),
+                    Err(error) => {
+                        error!(%error, count, "failed to keep a decrypted message; the envelopes come again");
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    debug!("empty envelope, message will be skipped!");
+                    opened.push(Opened::Nothing);
+                }
+                Err(error) => {
+                    error!(%error, "error opening envelope, message will be skipped!");
+                    opened.push(
+                        decryption_error(error, source, source_device, timestamp)
+                            .map_or(Opened::Nothing, Opened::Failed),
+                    );
+                }
+            }
+            acks.push(ack);
+        }
         if let Err(error) = transaction.commit().await {
-            error!(%error, "failed to commit a decrypted message; the envelope comes again");
-            return Opened::Nothing;
+            error!(%error, count, "failed to commit decrypted messages; the envelopes come again");
+            return;
         }
         drop(step);
-        ack.ack();
+        self.forget.clear();
+        for ack in acks {
+            ack.ack();
+        }
+        self.opened.extend(opened);
+    }
 
-        match opened {
-            Ok(Some((id, content))) => Opened::Content {
-                id,
-                content: Box::new(content),
-            },
-            Ok(None) => {
-                debug!("empty envelope, message will be skipped!");
-                Opened::Nothing
+    /// Forgets the kept contents handled since the last batch, in one transaction.
+    async fn forget_handled(&mut self) {
+        if self.forget.is_empty() {
+            return;
+        }
+        let forgotten = async {
+            let mut transaction = self.manager.store.transaction().await?;
+            for &id in &self.forget {
+                transaction.handled(id).await?;
             }
+            transaction.commit().await
+        };
+        match forgotten.await {
+            Ok(()) => self.forget.clear(),
             Err(error) => {
-                error!(%error, "error opening envelope, message will be skipped!");
-                decryption_error(error, source, source_device, timestamp)
-                    .map_or(Opened::Nothing, Opened::Failed)
+                error!(%error, "failed to forget handled messages; they are handled again at the next start")
             }
         }
     }
@@ -414,13 +497,6 @@ impl<S: Store> Receiver<S> {
             to.insert(sender);
         } else if delivered {
             to.remove(&sender);
-        }
-    }
-
-    /// Forgets the decrypted content `id`, now handled.
-    async fn handled(&mut self, id: u64) {
-        if let Err(error) = self.manager.store.handled(id).await {
-            error!(%error, "failed to forget a handled message; it is handled again at the next start");
         }
     }
 

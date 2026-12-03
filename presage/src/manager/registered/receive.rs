@@ -42,6 +42,32 @@ use crate::model::messages::Received;
 use crate::store::Store;
 use crate::{Error, Manager};
 
+/// How [`Manager::receive_messages_with`] receives.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ReceiveOptions {
+    /// Send a delivery receipt for each sealed sender message that asks for one, as Signal's
+    /// apps do: batched while the queued messages are drained, at once after. Turn it off to
+    /// send them yourself (to leave out unanswered message requests, say).
+    pub delivery_receipts: bool,
+}
+
+impl Default for ReceiveOptions {
+    fn default() -> Self {
+        Self {
+            delivery_receipts: true,
+        }
+    }
+}
+
+impl ReceiveOptions {
+    /// These options with [`Self::delivery_receipts`] set to `send`.
+    pub fn delivery_receipts(mut self, send: bool) -> Self {
+        self.delivery_receipts = send;
+        self
+    }
+}
+
 impl<S: Store> Manager<S, Registered> {
     /// Starts receiving and storing messages.
     ///
@@ -52,6 +78,14 @@ impl<S: Store> Manager<S, Registered> {
     /// Returns a [futures::Stream] of messages to consume. Messages will also be stored by the implementation of the [Store].
     pub async fn receive_messages(
         &mut self,
+    ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
+        self.receive_messages_with(ReceiveOptions::default()).await
+    }
+
+    /// [`Self::receive_messages`] with `options`.
+    pub async fn receive_messages_with(
+        &mut self,
+        options: ReceiveOptions,
     ) -> Result<impl Stream<Item = Received>, Error<S::Error>> {
         // NB: here, we initialise a *fresh* Signal websocket, which means any other use of the previous one will go into nirvana
         let identified_websocket = self.identified_websocket(true).await?;
@@ -91,7 +125,7 @@ impl<S: Store> Manager<S, Registered> {
             future::pending::<()>().await
         };
 
-        let receiver = Receiver::new(self.clone(), identified_websocket).await?;
+        let receiver = Receiver::new(self.clone(), identified_websocket, options).await?;
 
         debug!("starting to consume incoming message stream");
 
@@ -120,6 +154,8 @@ struct Receiver<S: Store> {
     /// NB: not persisted; receipts still pending when the stream is dropped are lost.
     pending_delivery_receipts: HashMap<ServiceId, Vec<u64>>,
     pending_delivery_receipts_count: usize,
+    /// [`ReceiveOptions::delivery_receipts`].
+    delivery_receipts: bool,
     queue_empty: bool,
     trust_roots: Vec<PublicKey>,
     aci_address: ProtocolAddress,
@@ -159,6 +195,7 @@ impl<S: Store> Receiver<S> {
     async fn new(
         manager: Manager<S, Registered>,
         identified_websocket: SignalWebSocket<websocket::Identified>,
+        options: ReceiveOptions,
     ) -> Result<Self, Error<S::Error>> {
         let (stored_packs_sender, stored_packs) = mpsc::unbounded();
         let device_id = manager.state.device_id();
@@ -178,6 +215,7 @@ impl<S: Store> Receiver<S> {
             message_sender: manager.new_message_sender().await?,
             pending_delivery_receipts: HashMap::new(),
             pending_delivery_receipts_count: 0,
+            delivery_receipts: options.delivery_receipts,
             queue_empty: false,
             trust_roots: manager
                 .state
@@ -813,6 +851,9 @@ impl<S: Store> Receiver<S> {
     }
 
     fn queue_delivery_receipt(&mut self, sender: ServiceId, timestamp: u64) {
+        if !self.delivery_receipts {
+            return;
+        }
         self.pending_delivery_receipts
             .entry(sender)
             .or_default()

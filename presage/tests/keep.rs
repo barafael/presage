@@ -103,9 +103,8 @@ async fn a_message_is_stored_in_its_senders_thread() {
 #[tokio::test]
 async fn only_the_sender_deletes_their_message() {
     let mut store = store().await;
-    keep(&mut store, &text(ALICE, 1000, "hi"), None)
-        .await
-        .unwrap();
+    let original = text(ALICE, 1000, "hi");
+    keep(&mut store, &original, None).await.unwrap();
     let thread = Thread::Contact(id(ALICE));
     // Bob's delete of Alice's message, in Alice's thread by the override.
     let refused = keep(&mut store, &delete(BOB, 2000, 1000), Some(thread.clone()))
@@ -119,7 +118,8 @@ async fn only_the_sender_deletes_their_message() {
         deleted,
         Kept::Deleted {
             thread: thread.clone(),
-            timestamp: 1000
+            timestamp: 1000,
+            deleted: Box::new(original),
         }
     );
     // Gone, not marked deleted.

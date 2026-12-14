@@ -19,7 +19,7 @@ use crate::Error;
 const DELETE_FOR_EVERYONE_WINDOW_MS: u64 = 2 * 24 * 60 * 60 * 1000;
 
 /// What [`keep`] did with a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Kept {
     /// Stored in `thread` under its sender and `timestamp`, where [`ContentsStore::message`]
@@ -29,12 +29,61 @@ pub enum Kept {
     Stored { thread: Thread, timestamp: u64 },
     /// An edit, stored in the place of the message sent at `timestamp`.
     Edited { thread: Thread, timestamp: u64 },
-    /// The message sent at `timestamp` deleted for everyone.
-    Deleted { thread: Thread, timestamp: u64 },
+    /// The message sent at `timestamp` deleted for everyone; `deleted` is what was stored.
+    Deleted {
+        thread: Thread,
+        timestamp: u64,
+        deleted: Box<Content>,
+    },
+    /// Messages another device of ours deleted for itself, with the contents stored.
+    DeletedForMe { deleted: Vec<(Thread, Content)> },
     /// Nothing stored: there was nothing to store, or it wasn't the sender's to change (see the
     /// log).
     NotStored,
 }
+
+/// Compares what was kept and where; the contents of what was deleted don't count.
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Stored { thread, timestamp },
+                Self::Stored {
+                    thread: t,
+                    timestamp: ts,
+                },
+            )
+            | (
+                Self::Edited { thread, timestamp },
+                Self::Edited {
+                    thread: t,
+                    timestamp: ts,
+                },
+            )
+            | (
+                Self::Deleted {
+                    thread, timestamp, ..
+                },
+                Self::Deleted {
+                    thread: t,
+                    timestamp: ts,
+                    ..
+                },
+            ) => thread == t && timestamp == ts,
+            (Self::DeletedForMe { deleted }, Self::DeletedForMe { deleted: d }) => {
+                deleted.len() == d.len()
+                    && deleted
+                        .iter()
+                        .zip(d)
+                        .all(|((a, x), (b, y))| a == b && x.metadata.sender == y.metadata.sender)
+            }
+            (Self::NotStored, Self::NotStored) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Kept {}
 
 /// Stores `message` as receiving does: a delete or an edit applied to the sender's own message,
 /// a receipt beside the messages, a contact's expire timer updated. `thread` names the thread of
@@ -112,6 +161,7 @@ pub async fn keep<S: Store>(
             content: Some(SyncContent::DeleteForMe(delete)),
             ..
         }) => {
+            let mut deleted = Vec::new();
             for d in delete.message_deletes.iter().flat_map(|m| &m.messages) {
                 let sender = match &d.author {
                     Some(Author::AuthorServiceId(id)) => {
@@ -138,12 +188,17 @@ pub async fn keep<S: Store>(
                     continue;
                 };
                 // Gone, not marked deleted: Signal-Desktop takes it out of the timeline too.
-                let result = store.delete_message(&thread, &sender, timestamp).await;
-                if !result.is_ok_and(|d| d) {
-                    warn!(
+                match store.delete_messages(&thread, &[(sender, timestamp)]).await {
+                    Ok(removed) if !removed.is_empty() => {
+                        deleted.extend(removed.into_iter().map(|c| (thread.clone(), c)));
+                    }
+                    _ => warn!(
                         "Could not delete message referenced by delete-for-self message; ignoring."
-                    );
+                    ),
                 }
+            }
+            if !deleted.is_empty() {
+                return Ok(Kept::DeletedForMe { deleted });
             }
             return Ok(Kept::NotStored);
         }
@@ -254,7 +309,11 @@ async fn delete_for_everyone<S: Store>(
             let timestamp = existing.metadata.client_timestamp.timestamp_millis() as u64;
             store.delete_message(&thread, &sender, timestamp).await?;
             debug!(%thread, timestamp, "message in thread deleted");
-            Ok(Kept::Deleted { thread, timestamp })
+            Ok(Kept::Deleted {
+                thread,
+                timestamp,
+                deleted: Box::new(existing),
+            })
         }
         Some(_) => {
             warn!(%thread, target, "ignoring delete of a message too old");

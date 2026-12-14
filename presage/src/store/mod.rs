@@ -210,6 +210,13 @@ pub trait ContentsStore: Send + Sync {
         timestamp: u64,
     ) -> impl Future<Output = Result<bool, Self::ContentsStoreError>>;
 
+    /// Delete messages from a thread by sender and timestamp, returning the deleted contents.
+    fn delete_messages(
+        &mut self,
+        thread: &Thread,
+        targets: &[(ServiceId, u64)],
+    ) -> impl Future<Output = Result<Vec<Content>, Self::ContentsStoreError>>;
+
     /// Retrieve a message from a [Thread] by its sender and timestamp. A message is known by
     /// both, as Signal's apps know it: two senders' messages can have the same timestamp.
     fn message(

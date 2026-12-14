@@ -2718,7 +2718,7 @@ dependencies = [
 [[package]]
 name = "libsignal-service"
 version = "0.1.0"
-source = "git+https://github.com/whisperfish/libsignal-service-rs?rev=bd40cb49a66c770c27f9f41fd3df029d068de025#bd40cb49a66c770c27f9f41fd3df029d068de025"
+source = "git+https://github.com/barafael/libsignal-service-rs?rev=a6e744266250d9c1271f90d87ad7e26933a1b0c0#a6e744266250d9c1271f90d87ad7e26933a1b0c0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -2734,6 +2734,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.13.0",
+ "hyper",
  "libsignal-account-keys",
  "libsignal-core",
  "libsignal-net",
@@ -2756,6 +2757,7 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-futures",
+ "tungstenite 0.28.0",
  "url",
  "usernames",
  "uuid",

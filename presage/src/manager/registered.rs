@@ -15,7 +15,7 @@ use libsignal_service::{
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
+    groups_v2::{decrypt_group, GroupsManager},
     messagepipe::ServiceCredentials,
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
@@ -58,6 +58,7 @@ use tracing::{debug, error, info, trace, warn};
 use url::Url;
 
 use super::account_keys::AccountKeys;
+use super::group_credentials::{GroupCredentialsCache, SharedGroupCredentials};
 use super::keep::{keep, keep_profile_key};
 use crate::model::contacts::Contact;
 use crate::model::previews;
@@ -103,6 +104,9 @@ pub struct Registered {
     /// a counter already used, which its recipient drops as a duplicate.
     pub(crate) session_step: Arc<Mutex<()>>,
 
+    /// The account's group credentials, which every groups manager made shares.
+    pub(crate) group_credentials: SharedGroupCredentials,
+
     pub(crate) data: Arc<RegistrationData>,
 }
 
@@ -124,6 +128,7 @@ impl Registered {
             settings: Default::default(),
             jobs_wake: Default::default(),
             session_step: Default::default(),
+            group_credentials: Default::default(),
             data: Arc::new(data),
         }
     }
@@ -683,11 +688,11 @@ impl<S: Store> Manager<S, Registered> {
 
     async fn groups_manager(
         &self,
-    ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
+    ) -> Result<GroupsManager<GroupCredentialsCache>, Error<S::Error>> {
         let service_configuration = self.state.service_configuration();
         let server_public_params = service_configuration.zkgroup_server_public_params;
 
-        let groups_credentials_cache = InMemoryCredentialsCache::default();
+        let groups_credentials_cache = self.state.group_credentials.cache();
         let groups_manager = GroupsManager::new(
             self.state.data.service_ids.clone(),
             self.identified_push_service(),
@@ -1697,7 +1702,7 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
 async fn sync_from_storage_service<S: Store>(
     store: &mut S,
     push_service: PushService,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     settings: &RwLock<Settings>,
 ) -> Result<Option<u64>, Error<S::Error>> {
     const READ_CHUNK: usize = 100;
@@ -1854,7 +1859,7 @@ async fn save_contact_record<S: Store>(
 /// Incoming messages keep known groups current, so only unknown ones are fetched.
 async fn save_unknown_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
 ) -> Result<(), Error<S::Error>> {
     let master_key: GroupMasterKeyBytes = master_key_bytes.try_into()?;
@@ -1882,7 +1887,7 @@ async fn save_unknown_group<S: Store>(
 /// Fetches and saves the group unless it is stored at `revision` already. Fails if fetching does.
 async fn update_group<S: Store>(
     store: &S,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {
@@ -1918,7 +1923,7 @@ async fn update_group<S: Store>(
 async fn update_group_or_owe<S: Store>(
     store: &S,
     jobs_wake: &tokio::sync::Notify,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {
@@ -1943,7 +1948,7 @@ async fn update_group_or_owe<S: Store>(
 async fn upsert_group<S: Store>(
     store: &S,
     jobs_wake: &tokio::sync::Notify,
-    groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {

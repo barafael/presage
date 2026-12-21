@@ -1,4 +1,8 @@
-use libsignal_service::{prelude::Content, protocol::ServiceId};
+use libsignal_service::{
+    prelude::Content,
+    proto::DecryptionErrorMessage,
+    protocol::{DeviceId, ServiceId, SignalProtocolError},
+};
 
 #[derive(Debug)]
 pub enum Received {
@@ -6,9 +10,22 @@ pub enum Received {
     /// once you're done synchronizing all pending messages for this registered client.
     QueueEmpty,
 
-    // Failed to receive a message from the specified service ID.
-    // A session reset with the contact may fix this.
-    DecryptionError(ServiceId),
+    /// Failed to decrypt a message; `sender_device` and `timestamp` name it as a retry receipt
+    /// does. A session reset may fix it, unless the error is [`SignalProtocolError::DuplicatedMessage`].
+    DecryptionError {
+        sender: ServiceId,
+        sender_device: DeviceId,
+        timestamp: u64,
+        error: SignalProtocolError,
+    },
+
+    /// One of the sender's devices failed to decrypt a message of ours: a retry receipt, which
+    /// names the message by its timestamp. Signal's clients resend it to that device.
+    RetryReceipt {
+        sender: ServiceId,
+        sender_device: DeviceId,
+        message: DecryptionErrorMessage,
+    },
 
     /// Incoming decrypted message with metadata and content
     Content(Box<Content>),

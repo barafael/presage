@@ -109,6 +109,9 @@ pub struct Registered {
     pub(crate) group_credentials: SharedGroupCredentials,
 
     pub(crate) data: Arc<RegistrationData>,
+    /// Our profile key, which the primary may change after linking; `data`'s is the one it was
+    /// linked with.
+    pub(crate) profile_key: Arc<std::sync::RwLock<ProfileKey>>,
     /// Whom our messages carry a PNI signature to: those who wrote to our PNI, until their
     /// delivery receipt shows they took a message from our ACI.
     pub(crate) pni_signature_to: Arc<std::sync::Mutex<std::collections::HashSet<ServiceId>>>,
@@ -133,6 +136,7 @@ impl Registered {
             jobs_wake: Default::default(),
             session_step: Default::default(),
             group_credentials: Default::default(),
+            profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
             data: Arc::new(data),
             pni_signature_to: Default::default(),
         }
@@ -151,6 +155,13 @@ impl Registered {
             .device_id
             .and_then(|d| d.try_into().ok())
             .unwrap_or(*DEFAULT_DEVICE_ID)
+    }
+
+    pub(crate) fn profile_key(&self) -> ProfileKey {
+        *self
+            .profile_key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn identified_push_service(&self) -> PushService {
@@ -482,9 +493,32 @@ impl<S: Store> Manager<S, Registered> {
         self.state.device_id()
     }
 
+    /// Our profile key, as it is now; [`Self::registration_data`]'s is the one this device was
+    /// registered or linked with.
+    pub fn profile_key(&self) -> ProfileKey {
+        self.state.profile_key()
+    }
+
+    /// Takes a new profile key of ours, as the primary makes one and tells its other devices.
+    /// It goes into what is sent from now on, and is saved. Whether it was new.
+    pub async fn set_profile_key(&mut self, key: ProfileKey) -> Result<bool, Error<S::Error>> {
+        if self.state.profile_key().get_bytes() == key.get_bytes() {
+            return Ok(false);
+        }
+        let mut data = (*self.state.data).clone();
+        data.profile_key = key;
+        self.store.save_registration_data(&data).await?;
+        *self
+            .state
+            .profile_key
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+        Ok(true)
+    }
+
     /// Fetches the profile (name, about, status emoji) of the registered user.
     pub async fn retrieve_profile(&mut self) -> Result<Profile, Error<S::Error>> {
-        self.retrieve_profile_by_uuid(self.state.data.service_ids.aci, self.state.data.profile_key)
+        self.retrieve_profile_by_uuid(self.state.data.service_ids.aci, self.state.profile_key())
             .await
     }
 
@@ -567,7 +601,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(false).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         account_manager
@@ -585,7 +619,7 @@ impl<S: Store> Manager<S, Registered> {
         let profile = account_manager.retrieve_profile(aci).await?;
         let _ = self
             .store
-            .save_profile(aci.into(), self.state.data.profile_key, profile, Utc::now())
+            .save_profile(aci.into(), self.state.profile_key(), profile, Utc::now())
             .await;
 
         Ok(())
@@ -784,7 +818,6 @@ impl<S: Store> Manager<S, Registered> {
         let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
-        let online_only = false;
         // Someone who wrote to our PNI knows only our number: the signature ties our ACI to it,
         // so that our answer joins their chat with our number (Signal-Desktop
         // `shareMyPhoneNumber`).
@@ -796,6 +829,8 @@ impl<S: Store> Manager<S, Registered> {
             .contains(&recipient);
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
+        // As Signal-Desktop: a queued typing indicator means nothing by the time it arrives.
+        let online_only = matches!(content_body, ContentBody::TypingMessage(_));
 
         self.restore_thread_timer(&thread, &mut content_body).await;
         self.fetch_link_previews(&mut content_body).await;
@@ -2264,10 +2299,11 @@ impl<S: Store> Manager<S, Registered> {
 
     /// Returns how this client was registered, either as a primary or secondary device.
     pub fn registration_type(&self) -> RegistrationType {
-        if self.state.data.device_name.is_some() {
-            RegistrationType::Secondary
-        } else {
+        // The primary is device 1; a linked device may have no name stored.
+        if self.device_id() == *DEFAULT_DEVICE_ID {
             RegistrationType::Primary
+        } else {
+            RegistrationType::Secondary
         }
     }
 
@@ -2282,7 +2318,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(false).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         account_manager
@@ -2328,7 +2364,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(false).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
 
         Ok(account_manager.linked_devices(&aci_protocol_store).await?)
@@ -2353,7 +2389,7 @@ impl<S: Store> Manager<S, Registered> {
         let mut account_manager = AccountManager::new(
             self.identified_push_service(),
             self.identified_websocket(false).await?,
-            Some(self.state.data.profile_key),
+            Some(self.state.profile_key()),
         );
         account_manager
             .update_device_name(
@@ -3029,11 +3065,32 @@ async fn save_contact_from_profile<S: Store>(
     Ok(())
 }
 
+/// The capabilities presage has, on any device.
+fn capabilities() -> DeviceCapabilities {
+    DeviceCapabilities {
+        storage: true,
+        transfer: false,
+        attachment_backfill: false,
+        spqr: true,
+        profiles_v2: false,
+        username_change_sync_message: true,
+    }
+}
+
 async fn set_account_attributes<S: Store>(
     account_manager: &mut AccountManager,
     store: &S,
     data: &RegistrationData,
+    registration_type: RegistrationType,
 ) -> Result<(), Error<S::Error>> {
+    // The attributes also set the account's registration lock, discoverability and access
+    // key, which are the primary's to set; Signal-Desktop, linked, sends only its capabilities.
+    if registration_type == RegistrationType::Secondary {
+        trace!("setting device capabilities");
+        account_manager.set_device_capabilities(&capabilities()).await?;
+        return Ok(());
+    }
+
     trace!("setting account attributes");
 
     let pni_registration_id = data.pni_registration_id.ok_or(Error::RelinkNecessary)?;
@@ -3059,14 +3116,7 @@ async fn set_account_attributes<S: Store>(
             registration_lock: None,
             unidentified_access_key: Some(data.profile_key.derive_access_key().to_vec()),
             unrestricted_unidentified_access: false,
-            capabilities: Some(DeviceCapabilities {
-                storage: true,
-                transfer: false,
-                attachment_backfill: false,
-                spqr: true,
-                profiles_v2: false,
-                username_change_sync_message: true,
-            }),
+            capabilities: Some(capabilities()),
             discoverable_by_phone_number: true,
             recovery_password: None,
             video: false,

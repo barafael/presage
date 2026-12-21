@@ -62,6 +62,7 @@ impl<S: Store> Manager<S, Registered> {
 
         let store_inner = self.store.clone();
         let registration_data_inner = self.registration_data().clone();
+        let registration_type = self.registration_type();
 
         // We make a task to update the account attributes and refresh pre keys as needed that will
         // only yield a value if one of the two operations fail (stop signal).
@@ -70,8 +71,13 @@ impl<S: Store> Manager<S, Registered> {
         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
         let refresh_registration_task = async move {
             if let Err(error) =
-                set_account_attributes(&mut account_manager, &store_inner, &registration_data_inner)
-                    .await
+                set_account_attributes(
+                    &mut account_manager,
+                    &store_inner,
+                    &registration_data_inner,
+                    registration_type,
+                )
+                .await
             {
                 error!(%error, "failed to set account attributes, this is problematic and should never happen!");
             }
@@ -225,6 +231,11 @@ impl<S: Store> Receiver<S> {
     }
 
     async fn handle_envelope(&mut self, envelope: Envelope, ack: AckHandle) -> Option<Received> {
+        // Who sent an unsealed envelope, as the server authenticated it: names the sender of a
+        // message that fails to decrypt. What a retry receipt names the message by.
+        let source = envelope.parse_source_service_id();
+        let timestamp = envelope.client_timestamp();
+        let source_device = envelope.source_device_id();
         // Not while a send steps the same session.
         let step = self.manager.state.session_step.clone().lock_owned().await;
         let opened = match envelope.parse_destination_service_id() {
@@ -262,15 +273,29 @@ impl<S: Store> Receiver<S> {
             }
             Err(error) => {
                 error!(%error, "error opening envelope, message will be skipped!");
-                if let ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError {
-                    sender: Some(sender),
-                    ..
-                }) = &error
-                {
-                    if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
-                        ack.ack();
-                        return Some(Received::DecryptionError(sender));
-                    }
+                // A sealed sender is known once the certificate checked out; an unsealed one is
+                // in the envelope.
+                use libsignal_service::protocol::DeviceId;
+                let failed = match error {
+                    ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError {
+                        sender: Some(sender),
+                        inner,
+                    }) => ServiceId::parse_from_service_id_string(sender.name())
+                        .zip(DeviceId::try_from(sender.device_id()).ok())
+                        .map(|(id, device)| (id, device, inner)),
+                    ServiceError::SignalProtocolError(error) => source
+                        .zip(DeviceId::try_from(source_device).ok())
+                        .map(|(sender, device)| (sender, device, error)),
+                    _ => None,
+                };
+                if let Some((sender, sender_device, error)) = failed {
+                    ack.ack();
+                    return Some(Received::DecryptionError {
+                        sender,
+                        sender_device,
+                        timestamp,
+                        error,
+                    });
                 }
                 None
             }
@@ -291,12 +316,18 @@ impl<S: Store> Receiver<S> {
             }
         }
 
-        if let ContentBody::DecryptionErrorMessage(e) = &content.body {
-            error!(
-                error = ?e,
-                "got error decrypting a message"
+        if let ContentBody::DecryptionErrorMessage(message) = content.body {
+            warn!(
+                sender = %content.metadata.sender.service_id_string(),
+                device = %content.metadata.sender_device,
+                timestamp = message.timestamp,
+                "a device of theirs failed to decrypt a message of ours"
             );
-            return Some(Received::DecryptionError(content.metadata.sender));
+            return Some(Received::RetryReceipt {
+                sender: content.metadata.sender,
+                sender_device: content.metadata.sender_device,
+                message,
+            });
         }
 
         match Origin::of(&content.metadata, &self.manager.state.data.service_ids) {

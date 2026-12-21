@@ -109,6 +109,9 @@ pub struct Registered {
     pub(crate) group_credentials: SharedGroupCredentials,
 
     pub(crate) data: Arc<RegistrationData>,
+    /// Whom our messages carry a PNI signature to: those who wrote to our PNI, until their
+    /// delivery receipt shows they took a message from our ACI.
+    pub(crate) pni_signature_to: Arc<std::sync::Mutex<std::collections::HashSet<ServiceId>>>,
 }
 
 impl fmt::Debug for Registered {
@@ -131,6 +134,7 @@ impl Registered {
             session_step: Default::default(),
             group_credentials: Default::default(),
             data: Arc::new(data),
+            pni_signature_to: Default::default(),
         }
     }
 
@@ -781,10 +785,15 @@ impl<S: Store> Manager<S, Registered> {
         let recipient = recipient.into();
 
         let online_only = false;
-        // TODO: Populate this flag based on the recipient information
-        //
-        // Issue <https://github.com/whisperfish/presage/issues/252>
-        let include_pni_signature = false;
+        // Someone who wrote to our PNI knows only our number: the signature ties our ACI to it,
+        // so that our answer joins their chat with our number (Signal-Desktop
+        // `shareMyPhoneNumber`).
+        let include_pni_signature = self
+            .state
+            .pni_signature_to
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&recipient);
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
 
@@ -1013,7 +1022,14 @@ impl<S: Store> Manager<S, Registered> {
         groups_manager
             .create_group(&mut rng(), &master_key, group)
             .await?;
-        upsert_group(&self.store, &mut groups_manager, &master_key, &0).await?;
+        upsert_group(
+            &self.store,
+            &self.state.jobs_wake,
+            &mut groups_manager,
+            &master_key,
+            &0,
+        )
+        .await?;
         let message = DataMessage {
             group_v2: Some(GroupContextV2 {
                 master_key: Some(master_key.to_vec()),
@@ -1066,8 +1082,14 @@ impl<S: Store> Manager<S, Registered> {
         let (group, revision, mut told, signed) = loop {
             attempt += 1;
             // The change must build on the latest revision.
-            let Some(group) =
-                upsert_group(&self.store, &mut groups_manager, master_key, &u32::MAX).await?
+            let Some(group) = upsert_group(
+                &self.store,
+                &self.state.jobs_wake,
+                &mut groups_manager,
+                master_key,
+                &u32::MAX,
+            )
+            .await?
             else {
                 return Err(Error::UnknownGroup);
             };
@@ -1104,7 +1126,14 @@ impl<S: Store> Manager<S, Registered> {
             left.revision = revision;
             self.store.save_group(*master_key, left).await?;
         } else {
-            upsert_group(&self.store, &mut groups_manager, master_key, &revision).await?;
+            upsert_group(
+                &self.store,
+                &self.state.jobs_wake,
+                &mut groups_manager,
+                master_key,
+                &revision,
+            )
+            .await?;
         }
         if let (GroupEdit::Avatar(avatar), Some(path)) = (&change, &avatar_key) {
             if !path.is_empty() {
@@ -1440,6 +1469,7 @@ impl<S: Store> Manager<S, Registered> {
         };
         let Some(group) = upsert_group(
             &self.store,
+            &self.state.jobs_wake,
             &mut groups_manager,
             &link.master_key,
             &u32::MAX,
@@ -2355,15 +2385,15 @@ impl<S: Store> Manager<S, Registered> {
             )?
             .send()
             .await
-            .map_err(ServiceError::from)?;
+            .map_err(libsignal_service::prelude::ServiceError::from)?;
         match response.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(None),
             reqwest::StatusCode::OK => {
-                let body = response.bytes().await.map_err(ServiceError::from)?;
+                let body = response.bytes().await.map_err(libsignal_service::prelude::ServiceError::from)?;
                 let archive: TransferArchiveResponse = serde_json::from_slice(&body)?;
                 Ok(Some(archive.into()))
             }
-            status => Err(ServiceError::UnhandledResponseCode {
+            status => Err(libsignal_service::prelude::ServiceError::UnhandledResponseCode {
                 status,
                 body: response.text().await.unwrap_or_default(),
             }
@@ -3311,5 +3341,31 @@ mod invitation_tests {
             pending(Uuid::from_u128(3), ServiceIdType::AccountIdentity),
         ]);
         assert_eq!(invited_as(&mixed, aci, pni), None);
+    }
+}
+
+
+/// Someone who wrote to our PNI gets our PNI signature with what we send, until their delivery
+/// receipt says they took a message from our ACI, as Signal-Desktop does.
+pub(super) fn note_pni_signature(
+    to: &std::sync::Mutex<std::collections::HashSet<ServiceId>>,
+    content: &Content,
+) {
+    use libsignal_service::protocol::ServiceIdKind;
+    let sender = content.metadata.sender;
+    if sender.kind() != ServiceIdKind::Aci {
+        return;
+    }
+    let to_our_pni = content.metadata.destination.kind() == ServiceIdKind::Pni;
+    let delivered = matches!(
+        &content.body,
+        ContentBody::ReceiptMessage(receipt)
+            if receipt.r#type() == libsignal_service::proto::receipt_message::Type::Delivery
+    );
+    let mut to = to.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if to_our_pni && !delivered {
+        to.insert(sender);
+    } else if delivered {
+        to.remove(&sender);
     }
 }

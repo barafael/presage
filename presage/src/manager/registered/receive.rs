@@ -9,7 +9,7 @@ use libsignal_service::{
     cipher::SealedSenderDecryptionError,
     content::{sync_message::request::Type as RequestType, Content, ContentBody},
     envelope::Envelope,
-    groups_v2::{GroupsManager, InMemoryCredentialsCache},
+    groups_v2::GroupsManager,
     libsignal_account_keys::AccountEntropyPool,
     messagepipe::{AckHandle, Incoming, MessagePipe},
     prelude::ServiceError,
@@ -31,6 +31,7 @@ use super::{
     save_message, set_account_attributes, update_group_or_owe, MessageSender, Registered,
     RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
+use crate::manager::group_credentials::GroupCredentialsCache;
 use crate::model::jobs::Job;
 use crate::model::messages::Received;
 use crate::store::Store;
@@ -133,7 +134,7 @@ impl<S: Store> Drop for JobsRunner<S> {
 struct Receiver<S: Store> {
     manager: Manager<S, Registered>,
     encrypted_messages: Pin<Box<dyn Stream<Item = Result<Incoming, ServiceError>> + Send>>,
-    groups_manager: GroupsManager<InMemoryCredentialsCache>,
+    groups_manager: GroupsManager<GroupCredentialsCache>,
     message_sender: MessageSender<S::AciStore>,
     /// Delivery receipts batched while the queued messages are drained.
     ///
@@ -354,6 +355,8 @@ impl<S: Store> Receiver<S> {
         {
             error!(%error, "error saving message to store");
         }
+
+        super::note_pni_signature(&self.manager.state.pni_signature_to, &content);
 
         Some(Received::Content(Box::new(content)))
     }

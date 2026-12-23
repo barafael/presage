@@ -13,7 +13,7 @@ cdsi = ["libsignal-service/cdsi"]
 
 [dependencies]
 # Until the needed libsignal-service changes land upstream.
-libsignal-service = { git = "https://github.com/barafael/libsignal-service-rs", rev = "e148cc45b343cadaf4be59d4d052681ce3dbda93", default-features = false, features = [
+libsignal-service = { git = "https://github.com/barafael/libsignal-service-rs", rev = "8ebf13dc02109a8fcea02be9334d4640694f4589", default-features = false, features = [
     "phonenumber",
 ] }
 

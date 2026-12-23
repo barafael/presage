@@ -694,7 +694,7 @@ async fn receive<S: Store>(
                     break;
                 }
             }
-            Received::Content(content) => {
+            Received::Content { content, .. } => {
                 process_incoming_message(
                     &mut manager,
                     attachments_tmp_dir.path(),

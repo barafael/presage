@@ -227,6 +227,23 @@ pub trait ContentsStore: Send + Sync {
         timestamp: u64,
     ) -> impl Future<Output = Result<Option<Content>, Self::ContentsStoreError>>;
 
+    /// Keeps `content`, just decrypted, until it is [handled](ContentsStore::handled).
+    fn keep_decrypted(
+        &mut self,
+        content: &Content,
+    ) -> impl Future<Output = Result<u64, Self::ContentsStoreError>>;
+
+    /// What was decrypted and kept, and not handled yet, in the order it came.
+    fn decrypted(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(u64, Content)>, Self::ContentsStoreError>>;
+
+    /// Notes a try at handling the decrypted content `id`; how many it has had, this counted.
+    fn tried(&mut self, id: u64) -> impl Future<Output = Result<u32, Self::ContentsStoreError>>;
+
+    /// Forgets the decrypted content `id`, now handled.
+    fn handled(&mut self, id: u64) -> impl Future<Output = Result<(), Self::ContentsStoreError>>;
+
     /// Retrieve the message of `sender`'s that `timestamp` names in a [Thread]: the one sent
     /// then, or else the one whose latest edit was. Signal's apps name an edited message by its
     /// latest edit's time, and an edit comes within [EDIT_WINDOW_MS] of the message.
@@ -585,6 +602,14 @@ pub trait Store:
     fn clear(
         &mut self,
     ) -> impl Future<Output = Result<(), <Self as StateStore>::StateStoreError>> + Send;
+
+    /// The same store, its writes from here on in one transaction: [Store::commit] writes all
+    /// of them, and dropping it instead writes none. Other writers wait until it ends, so keep
+    /// it short. A store already in a transaction gives that one.
+    fn transaction(&self) -> impl Future<Output = Result<Self, Self::Error>>;
+
+    /// Writes the transaction begun with [Store::transaction]; does nothing for a store in none.
+    fn commit(self) -> impl Future<Output = Result<(), Self::Error>>;
 
     fn aci_protocol_store(&self) -> Self::AciStore;
 

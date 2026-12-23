@@ -20,7 +20,7 @@ use presage::{
     proto::{Verified, verified},
     store::{ContentsStore, MessageIterationOrder, MessagesQueryParams, StickerPack, Thread},
 };
-use sqlx::{query, query_as, query_scalar, types::Json};
+use sqlx::{Row, query, query_as, query_scalar, types::Json};
 use tracing::warn;
 
 use crate::{
@@ -216,6 +216,91 @@ impl ContentsStore for SqliteStore {
         .await?;
 
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn keep_decrypted(&mut self, content: &Content) -> Result<u64, Self::ContentsStoreError> {
+        let Metadata {
+            sender,
+            destination,
+            sender_device,
+            client_timestamp,
+            needs_receipt,
+            unidentified_sender,
+            server_guid: _,
+            was_plaintext,
+            server_timestamp,
+            pni_verified,
+        } = &content.metadata;
+        let timestamp = client_timestamp.timestamp_millis();
+        let server_timestamp = server_timestamp.timestamp_millis();
+        let sender_device: u8 = (*sender_device).into();
+        let sender_service_id = sender.service_id_string();
+        let destination_service_id = destination.service_id_string();
+        let proto_bytes = prost::Message::encode_to_vec(&content.body.clone().into_proto());
+        let pni_verified = pni_verified.as_ref().map(|p| p.service_id_string());
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO decrypted_contents (ts, server_ts, sender_service_id, sender_device_id, destination_service_id, needs_receipt, unidentified_sender, content_body, was_plaintext, pni_verified) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(timestamp)
+        .bind(server_timestamp)
+        .bind(sender_service_id)
+        .bind(sender_device as i64)
+        .bind(destination_service_id)
+        .bind(needs_receipt)
+        .bind(unidentified_sender)
+        .bind(proto_bytes)
+        .bind(was_plaintext)
+        .bind(pni_verified)
+        .fetch_one(&self.db)
+        .await?;
+        u64::try_from(id).map_err(|_| SqliteStoreError::InvalidFormat)
+    }
+
+    async fn decrypted(&self) -> Result<Vec<(u64, Content)>, Self::ContentsStoreError> {
+        let rows = sqlx::query(
+            "SELECT id, ts, server_ts, sender_service_id, sender_device_id, destination_service_id, needs_receipt, unidentified_sender, content_body, was_plaintext, pni_verified FROM decrypted_contents ORDER BY id",
+        )
+        .fetch_all(&self.db)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let id = u64::try_from(row.try_get::<i64, _>("id")?)
+                    .map_err(|_| SqliteStoreError::InvalidFormat)?;
+                let message = SqlMessage {
+                    ts: row.try_get("ts")?,
+                    server_ts: row.try_get("server_ts")?,
+                    sender_service_id: row.try_get("sender_service_id")?,
+                    sender_device_id: row.try_get("sender_device_id")?,
+                    destination_service_id: row.try_get("destination_service_id")?,
+                    needs_receipt: row.try_get("needs_receipt")?,
+                    unidentified_sender: row.try_get("unidentified_sender")?,
+                    content_body: row.try_get("content_body")?,
+                    was_plaintext: row.try_get("was_plaintext")?,
+                    pni_verified: row.try_get("pni_verified")?,
+                };
+                Ok((id, message.try_into()?))
+            })
+            .collect()
+    }
+
+    async fn tried(&mut self, id: u64) -> Result<u32, Self::ContentsStoreError> {
+        let id = i64::try_from(id).map_err(|_| SqliteStoreError::InvalidFormat)?;
+        let tries = sqlx::query_scalar::<_, i64>(
+            "UPDATE decrypted_contents SET tries = tries + 1 WHERE id = ? RETURNING tries",
+        )
+        .bind(id)
+        .fetch_one(&self.db)
+        .await?;
+        u32::try_from(tries).map_err(|_| SqliteStoreError::InvalidFormat)
+    }
+
+    async fn handled(&mut self, id: u64) -> Result<(), Self::ContentsStoreError> {
+        let id = i64::try_from(id).map_err(|_| SqliteStoreError::InvalidFormat)?;
+        sqlx::query("DELETE FROM decrypted_contents WHERE id = ?")
+            .bind(id)
+            .execute(&self.db)
+            .await?;
         Ok(())
     }
 
@@ -1611,7 +1696,7 @@ mod test {
 
         all.run(&db).await?;
         let store = SqliteStore {
-            db,
+            db: crate::db::Db::Pool(db),
             trust_new_identities: OnNewIdentity::Trust,
         };
         let thread = Thread::Contact(sender);

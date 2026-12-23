@@ -68,12 +68,14 @@ use crate::model::settings::Settings;
 use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
-use crate::{model::groups::Group, AvatarBytes, Error, Manager};
+use crate::{manager::Kept, model::groups::Group, AvatarBytes, Error, Manager};
 use libsignal_service::proto::{manifest_record, storage_record};
 use libsignal_service::StorageService;
 
 mod jobs;
 mod receive;
+
+pub use self::receive::ReceiveOptions;
 
 // Signal-Android refetches profiles that are older than a day.
 const PROFILE_MAX_AGE: TimeDelta = TimeDelta::days(1);
@@ -2964,7 +2966,7 @@ async fn save_message<S: Store>(
     jobs_wake: &tokio::sync::Notify,
     message: Content,
     override_thread: Option<Thread>,
-) -> Result<(), Error<S::Error>> {
+) -> Result<Kept, Error<S::Error>> {
     // derive the thread from the message type
     let received = override_thread.is_none();
     let thread = override_thread.unwrap_or(Thread::try_from(&message)?);
@@ -2974,8 +2976,7 @@ async fn save_message<S: Store>(
     }
 
     // A received message names no thread: keep tells it so from that.
-    keep(store, &message, (!received).then_some(thread)).await?;
-    Ok(())
+    keep(store, &message, (!received).then_some(thread)).await
 }
 
 const STORY_LIFESPAN_MILLIS: u64 = 24 * 60 * 60 * 1000;

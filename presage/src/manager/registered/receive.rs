@@ -410,7 +410,7 @@ impl<S: Store> Receiver<S> {
             self.queue_delivery_receipt(content.metadata.sender, timestamp);
         }
 
-        if let Err(error) = save_message(
+        let kept = match save_message(
             &mut self.manager.store,
             &self.manager.state.jobs_wake,
             content.clone(),
@@ -418,12 +418,16 @@ impl<S: Store> Receiver<S> {
         )
         .await
         {
-            error!(%error, "error saving message to store");
-        }
+            Ok(kept) => kept,
+            Err(error) => {
+                error!(%error, "error saving message to store");
+                crate::manager::Kept::NotStored
+            }
+        };
 
         super::note_pni_signature(&self.manager.state.pni_signature_to, &content);
 
-        Some(Received::Content(Box::new(content)))
+        Some(Received::Content { content: Box::new(content), kept })
     }
 
     /// What only our own devices may ask.

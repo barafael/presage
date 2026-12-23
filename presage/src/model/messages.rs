@@ -1,3 +1,4 @@
+use crate::manager::Kept;
 use libsignal_service::{
     prelude::Content,
     proto::DecryptionErrorMessage,
@@ -27,8 +28,8 @@ pub enum Received {
         message: DecryptionErrorMessage,
     },
 
-    /// Incoming decrypted message with metadata and content
-    Content(Box<Content>),
+    /// Incoming decrypted message with metadata and content, and what was kept of it.
+    Content { content: Box<Content>, kept: Kept },
 
     /// A sticker pack installed on another device (announced in a sync message, which comes as
     /// [`Received::Content`] first) has been downloaded and stored: it can be listed now.

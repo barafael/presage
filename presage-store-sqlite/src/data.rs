@@ -181,6 +181,8 @@ impl SqlGroup<'_> {
             requesting_members,
             invite_link_password: invite_link_password.unwrap_or_default(),
             description,
+            announcements_only: false,
+            terminated: false,
         };
         Ok((master_key, group))
     }

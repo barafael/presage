@@ -35,4 +35,17 @@ pub enum Received {
     StickerPackInstalled {
         pack_id: Vec<u8>,
     },
+
+    /// Changes to a group that no message told of, oldest first.
+    MissedGroupChanges {
+        master_key: [u8; 32],
+        changes: Vec<MissedGroupChange>,
+    },
+}
+
+/// A group change no message told of.
+#[derive(Debug, Clone)]
+pub struct MissedGroupChange {
+    pub changes: libsignal_service::groups_v2::GroupChanges,
+    pub signed: libsignal_service::proto::GroupChange,
 }

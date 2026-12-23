@@ -11,7 +11,7 @@ pub mod replicas;
 pub mod settings;
 pub mod stories;
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub enum ServiceIdType {
     /// Account Identity (ACI)
     ///

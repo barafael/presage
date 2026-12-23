@@ -724,6 +724,9 @@ async fn receive<S: Store>(
             Received::StickerPackInstalled { pack_id } => {
                 println!("installed sticker pack {}", hex::encode(pack_id))
             }
+            Received::MissedGroupChanges { master_key, changes } => {
+                println!("missed {} group change(s) in {}", changes.len(), hex::encode(master_key));
+            }
         }
     }
 

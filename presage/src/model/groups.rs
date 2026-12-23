@@ -1,7 +1,9 @@
+use base64::Engine as _;
 use libsignal_service::{
-    groups_v2::{AccessRequired, GroupInviteLink, Role},
+    groups_v2::{AccessRequired, GroupChange, GroupChanges, GroupInviteLink, Role},
     prelude::{ProfileKey, Timer, Uuid},
-    protocol::Aci,
+    protocol::{Aci, ServiceId},
+    utils::BASE64_RELAXED,
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +24,7 @@ fn default_access_required() -> AccessRequired {
     AccessRequired::Member
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Group {
     pub title: String,
     pub avatar: String,
@@ -34,6 +36,12 @@ pub struct Group {
     pub requesting_members: Vec<RequestingMember>,
     pub invite_link_password: Vec<u8>,
     pub description: Option<String>,
+    /// Only admins may send messages.
+    #[serde(default)]
+    pub announcements_only: bool,
+    /// An admin ended the group.
+    #[serde(default)]
+    pub terminated: bool,
 }
 
 impl Group {
@@ -53,6 +61,130 @@ impl Group {
             password: self.invite_link_password.clone(),
         })
     }
+
+    /// Applies `changes`, the group's next revision, as the server made it.
+    pub fn apply(&mut self, changes: &GroupChanges) -> bool {
+        if changes.version != self.revision.wrapping_add(1) {
+            return false;
+        }
+        let mut next = self.clone();
+        for change in &changes.changes {
+            if !next.apply_one(change, changes.version) {
+                return false;
+            }
+        }
+        next.revision = changes.version;
+        *self = next;
+        true
+    }
+
+    fn apply_one(&mut self, change: &GroupChange, version: u32) -> bool {
+        match change {
+            GroupChange::NewMember(member) => {
+                self.forget(&ServiceId::from(member.aci));
+                self.members.push(member.clone().into());
+            }
+            GroupChange::DeleteMember(aci) => self.members.retain(|m| m.aci != *aci),
+            GroupChange::ModifyMemberRole { aci, role } => match self.member(aci) {
+                Some(member) => member.role = *role,
+                None => return false,
+            },
+            GroupChange::ModifyMemberProfileKey { aci, profile_key } => match self.member(aci) {
+                Some(member) => member.profile_key = *profile_key,
+                None => return false,
+            },
+            GroupChange::NewPendingMember(pending) => {
+                self.pending_members.push(pending.clone().into())
+            }
+            GroupChange::DeletePendingMember(address) => {
+                self.pending_members.retain(|p| !p.is(address))
+            }
+            GroupChange::PromotePendingMember { address, profile_key } => {
+                let ServiceId::Aci(aci) = address else { return false; };
+                let Some(role) = self.take_pending(address) else { return false; };
+                self.join(*aci, role, *profile_key, version);
+            }
+            GroupChange::PromotePendingPniAciMemberProfileKey(promoted) => {
+                let Some(role) = self.take_pending(&ServiceId::from(promoted.pni)) else { return false; };
+                self.join(promoted.aci, role, promoted.profile_key, version);
+            }
+            GroupChange::NewRequestingMember(requesting) => {
+                self.requesting_members.retain(|r| r.aci != requesting.aci);
+                self.requesting_members.push(requesting.clone().into());
+            }
+            GroupChange::DeleteRequestingMember(aci) => self.requesting_members.retain(|r| r.aci != *aci),
+            GroupChange::PromoteRequestingMember { aci, role } => {
+                let Some(index) = self.requesting_members.iter().position(|r| r.aci == *aci) else { return false; };
+                let requesting = self.requesting_members.remove(index);
+                self.join(*aci, *role, requesting.profile_key, version);
+            }
+            GroupChange::Title(title) => self.title = title.clone(),
+            GroupChange::Avatar(path) => self.avatar = path.clone(),
+            GroupChange::Timer(timer) => self.disappearing_messages_timer = timer.clone(),
+            GroupChange::Description(description) => self.description = description.clone(),
+            GroupChange::InviteLinkPassword(password) => match BASE64_RELAXED.decode(password) {
+                Ok(password) => self.invite_link_password = password,
+                Err(_) => return false,
+            },
+            GroupChange::AttributeAccess(access) => match &mut self.access_control {
+                Some(control) => control.attributes = *access,
+                None => return false,
+            },
+            GroupChange::MemberAccess(access) => match &mut self.access_control {
+                Some(control) => control.members = *access,
+                None => return false,
+            },
+            GroupChange::InviteLinkAccess(access) => match &mut self.access_control {
+                Some(control) => control.add_from_invite_link = *access,
+                None => return false,
+            },
+            GroupChange::MemberLabelAccess(access) => match &mut self.access_control {
+                Some(control) => control.member_label = *access,
+                None => return false,
+            },
+            GroupChange::MemberLabel { user_id, label_emoji, label_string } => {
+                let ServiceId::Aci(aci) = user_id else { return false; };
+                match self.member(aci) {
+                    Some(member) => {
+                        member.label = label_string.clone();
+                        member.label_emoji = label_emoji.clone();
+                    }
+                    None => return false,
+                }
+            }
+            GroupChange::AnnouncementOnly(only) => self.announcements_only = *only,
+            GroupChange::TerminateGroup => self.terminated = true,
+            GroupChange::AddBannedMember(_) | GroupChange::DeleteBannedMember(_) => {}
+        }
+        true
+    }
+
+    fn member(&mut self, aci: &Aci) -> Option<&mut Member> {
+        self.members.iter_mut().find(|member| member.aci == *aci)
+    }
+
+    fn take_pending(&mut self, address: &ServiceId) -> Option<Role> {
+        let index = self.pending_members.iter().position(|p| p.is(address))?;
+        Some(self.pending_members.remove(index).role)
+    }
+
+    fn join(&mut self, aci: Aci, role: Role, profile_key: ProfileKey, version: u32) {
+        self.forget(&ServiceId::from(aci));
+        self.members.push(Member {
+            aci,
+            role,
+            profile_key,
+            joined_at_revision: version,
+            label: None,
+            label_emoji: None,
+        });
+    }
+
+    fn forget(&mut self, address: &ServiceId) {
+        self.members.retain(|m| ServiceId::from(m.aci) != *address);
+        self.pending_members.retain(|p| !p.is(address));
+        self.requesting_members.retain(|r| ServiceId::from(r.aci) != *address);
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -66,7 +198,7 @@ pub struct Member {
     pub label_emoji: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PendingMember {
     // for backwards compatibility
     pub uuid: Uuid,
@@ -85,6 +217,13 @@ pub struct RequestingMember {
     #[debug(ignore)]
     pub profile_key: ProfileKey,
     pub timestamp: u64,
+}
+
+impl PendingMember {
+    fn is(&self, address: &ServiceId) -> bool {
+        self.uuid == address.raw_uuid()
+            && self.service_id_type == ServiceIdType::from(address.kind())
+    }
 }
 
 impl From<libsignal_service::groups_v2::Group> for Group {
@@ -108,6 +247,8 @@ impl From<libsignal_service::groups_v2::Group> for Group {
                 .collect(),
             invite_link_password: val.invite_link_password,
             description: val.description_text,
+            announcements_only: val.announcements_only,
+            terminated: val.terminated,
         }
     }
 }

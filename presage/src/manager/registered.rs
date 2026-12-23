@@ -349,6 +349,18 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
+    /// What the server warned of when the current connection was made (`X-Signal-Alert`).
+    /// Empty without a connection.
+    pub async fn server_alerts(&self) -> Vec<String> {
+        self.state
+            .identified_websocket
+            .lock()
+            .await
+            .as_ref()
+            .map(|ws| ws.alerts())
+            .unwrap_or_default()
+    }
+
     /// Returns the current unidentified websocket, or creates a new one
     ///
     /// A new one is created if the current websocket is closed, or if there is none yet.
@@ -838,7 +850,8 @@ impl<S: Store> Manager<S, Registered> {
         let sender_certificate = self.sender_certificate().await?;
         let unidentified_access = self
             .unidentified_access(&recipient, &sender_certificate)
-            .await?;
+            .await?
+            .or_else(|| story_access(&content_body, &sender_certificate));
 
         // we need to put our profile key in DataMessage
         if let ContentBody::DataMessage(message) = &mut content_body {
@@ -1466,6 +1479,8 @@ impl<S: Store> Manager<S, Registered> {
                 }],
                 invite_link_password: link.password.clone(),
                 description: info.description_text,
+                announcements_only: false,
+                terminated: false,
             };
             let mut group = group;
             let avatar = if info.avatar.is_empty() {
@@ -3348,6 +3363,8 @@ mod invitation_tests {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         assert_eq!(
             told_of_changes(&group, aci, pni),
@@ -3373,6 +3390,8 @@ mod invitation_tests {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         assert_eq!(invited_as(&group(vec![]), aci, pni), None);
         let by_aci = group(vec![pending(
@@ -3418,4 +3437,16 @@ pub(super) fn note_pni_signature(
     } else if delivered {
         to.remove(&sender);
     }
+}
+
+
+/// Stories are stored without their sender, and the server checks no access key for them.
+fn story_access(
+    content_body: &ContentBody,
+    sender_certificate: &SenderCertificate,
+) -> Option<UnidentifiedAccess> {
+    matches!(content_body, ContentBody::StoryMessage(_)).then(|| UnidentifiedAccess {
+        key: vec![0; 16],
+        certificate: sender_certificate.clone(),
+    })
 }

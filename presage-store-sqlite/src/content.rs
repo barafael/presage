@@ -1285,6 +1285,8 @@ mod test {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         store.save_group(master_key, group).await?;
         assert!(!store.is_group_left(master_key).await?);
@@ -1342,6 +1344,8 @@ mod test {
             requesting_members: vec![],
             invite_link_password: vec![],
             description: None,
+            announcements_only: false,
+            terminated: false,
         };
         assert!(store.profile_key(&aci.into()).await?.is_none());
         store.save_group([2u8; 32], group).await?;

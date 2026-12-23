@@ -358,8 +358,9 @@ impl<S: Store> Manager<S, Registered> {
         }
     }
 
-    /// What the server warned of when the current connection was made (`X-Signal-Alert`).
-    /// Empty without a connection.
+    /// What the server warned of when the current connection was made (`X-Signal-Alert`):
+    /// `idle-primary-device`, say, when the primary hasn't been seen for a while and the server
+    /// may remove the account's linked devices. Empty without a connection.
     pub async fn server_alerts(&self) -> Vec<String> {
         self.state
             .identified_websocket
@@ -369,7 +370,6 @@ impl<S: Store> Manager<S, Registered> {
             .map(|ws| ws.alerts())
             .unwrap_or_default()
     }
-
     /// Returns the current unidentified websocket, or creates a new one
     ///
     /// A new one is created if the current websocket is closed, or if there is none yet.

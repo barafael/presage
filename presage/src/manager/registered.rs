@@ -876,7 +876,6 @@ impl<S: Store> Manager<S, Registered> {
         message: impl Into<ContentBody>,
         timestamp: u64,
     ) -> Result<Content, Error<S::Error>> {
-        let mut sender = self.new_message_sender().await?;
         let recipient = recipient.into();
 
         // Someone who wrote to our PNI knows only our number: the signature ties our ACI to it,
@@ -911,12 +910,15 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         let full_body = self
-            .attach_long_text(&mut sender, &mut content_body)
+            .attach_long_text(&mut self.new_message_sender().await?, &mut content_body)
             .await?;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        let step = self.state.session_lock.step().await;
-        sender
+        let lock = self.state.session_lock.clone();
+        let step = lock.step().await;
+        let mut sent = self
+            .new_message_sender()
+            .await?
             .send_message(
                 &recipient,
                 unidentified_access.as_ref(),
@@ -925,8 +927,24 @@ impl<S: Store> Manager<S, Registered> {
                 include_pni_signature,
                 online_only,
             )
-            .await?;
+            .await;
+        if sent.as_ref().is_err_and(websocket_closed) {
+            warn!("websocket closed while sending; retrying on a new connection");
+            sent = self
+                .new_message_sender()
+                .await?
+                .send_message(
+                    &recipient,
+                    unidentified_access.as_ref(),
+                    content_body.clone(),
+                    timestamp,
+                    include_pni_signature,
+                    online_only,
+                )
+                .await;
+        }
         drop(step);
+        sent?;
 
         // save the message
         if let (Some(body), Some(data_message)) = (full_body, data_message_mut(&mut content_body)) {
@@ -2013,9 +2031,8 @@ impl<S: Store> Manager<S, Registered> {
         self.fetch_link_previews(&mut content_body).await;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        let mut sender = self.new_message_sender().await?;
         let full_body = self
-            .attach_long_text(&mut sender, &mut content_body)
+            .attach_long_text(&mut self.new_message_sender().await?, &mut content_body)
             .await?;
 
         let mut groups_manager = Box::pin(self.groups_manager()).await?;
@@ -2048,7 +2065,8 @@ impl<S: Store> Manager<S, Registered> {
         {
             let unidentified_access = self
                 .unidentified_access(&member.aci.into(), &sender_certificate)
-                .await?;
+                .await?
+                .or_else(|| story_access(&content_body, &sender_certificate));
             let include_pni_signature = false;
             recipients.push((
                 member.aci.into(),
@@ -2058,9 +2076,10 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         let online_only = false;
+        let mut sender = self.new_message_sender().await?;
         let lock = self.state.session_lock.clone();
         let step = lock.step().await;
-        let results = match self
+        let mut results = match self
             .send_with_sender_key(
                 &mut sender,
                 master_key_bytes,
@@ -2074,11 +2093,36 @@ impl<S: Store> Manager<S, Registered> {
             Some(results) => results,
             None => {
                 sender
-                    .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
+                    .send_message_to_group(recipients.clone(), content_body.clone(), timestamp, online_only)
                     .await
             }
         };
         drop(step);
+
+        let again: Vec<_> = recipients
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| result.as_ref().is_err_and(websocket_closed))
+            .map(|(recipient, _)| recipient.clone())
+            .collect();
+        if !again.is_empty() {
+            warn!(
+                recipients = again.len(),
+                "websocket closed while sending to the group; retrying on a new connection"
+            );
+            let mut retried = self
+                .new_message_sender()
+                .await?
+                .send_message_to_group(&again, content_body.clone(), timestamp, online_only)
+                .await
+                .into_iter();
+            for result in results
+                .iter_mut()
+                .filter(|result| result.as_ref().is_err_and(websocket_closed))
+            {
+                *result = retried.next().expect("one result per retried recipient");
+            }
+        }
 
         // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
         results
@@ -2816,6 +2860,16 @@ fn strip_long_text_attachments(data_message: &mut DataMessage) {
     data_message
         .attachments
         .retain(|a| a.content_type() != LONG_TEXT_CONTENT_TYPE);
+}
+
+/// The websocket's task ended before the request went out; a new connection can carry it.
+fn websocket_closed(error: &MessageSenderError) -> bool {
+    matches!(
+        error,
+        MessageSenderError::ServiceError(
+            libsignal_service::push_service::ServiceError::WsClosing { .. }
+        )
+    )
 }
 
 /// Set the timestamp in any DataMessage so it matches its envelope's

@@ -21,7 +21,7 @@ use libsignal_service::{ProfileManagerError, StorageServiceError};
 use tracing::{debug, error, warn};
 
 use super::{
-    blocked_sync_message, download_sticker_pack, save_contact_from_profile, update_group,
+    blocked_sync_message, download_sticker_pack, fetch_group_at_revision, save_contact_from_profile,
     Registered,
 };
 use crate::model::jobs::{backoff, Job, QueuedJob};
@@ -71,7 +71,7 @@ impl<S: Store> Manager<S, Registered> {
                 revision,
             } => {
                 let mut groups_manager = Box::pin(self.groups_manager()).await?;
-                update_group(&self.store, &mut groups_manager, master_key, revision).await?;
+                fetch_group_at_revision(&self.store, &mut groups_manager, master_key, revision).await?;
                 Ok(Vec::new())
             }
             Job::InstallStickerPack { pack_id, pack_key } => {
@@ -120,7 +120,7 @@ impl<S: Store> Manager<S, Registered> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let aci = self.state.data.service_ids.aci();
                 let mut sender = self.new_message_sender().await?;
-                let _step = self.state.session_step.lock().await;
+                let _step = self.state.session_lock.step().await;
                 sender
                     .send_contact_details(
                         &ServiceId::Aci(aci),
@@ -177,7 +177,7 @@ impl<S: Store> Manager<S, Registered> {
 
     async fn send_sync(&self, content: SyncContent) -> Result<(), Error<S::Error>> {
         let mut sender = self.new_message_sender().await?;
-        let _step = self.state.session_step.lock().await;
+        let _step = self.state.session_lock.step().await;
         sender
             .send_sync_message(SyncMessage {
                 content: Some(content),

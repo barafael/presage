@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{TimeDelta, TimeZone, Utc};
 use futures::{future, AsyncReadExt};
 use libsignal_service::libsignal_account_keys::AccountEntropyPool;
-use libsignal_service::pre_keys::PreKeysStore;
+use libsignal_service::{pre_keys::PreKeysStore, session_lock::SessionLock};
 use libsignal_service::prelude::SessionStoreExt;
 use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
@@ -33,8 +33,8 @@ use libsignal_service::{
         Username,
     },
     provisioning::ProvisioningError,
-    push_service::{HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
-    sender::{AttachmentSpec, AttachmentUploadError},
+    push_service::{HIGHEST_KNOWN_CHANGE_EPOCH, HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    sender::{AttachmentSpec, AttachmentUploadError, SendMessageResult},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
     utils::TryIntoE164,
@@ -68,7 +68,7 @@ use crate::model::settings::Settings;
 use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
-use crate::{manager::Kept, model::groups::Group, AvatarBytes, Error, Manager};
+use crate::{manager::Kept, model::groups::{Group, GroupSenderKey, SharedDevice}, model::messages::MissedGroupChange, AvatarBytes, Error, Manager};
 use libsignal_service::proto::{manifest_record, storage_record};
 use libsignal_service::StorageService;
 
@@ -101,11 +101,10 @@ pub struct Registered {
     pub(crate) settings: Arc<RwLock<Settings>>,
     /// Wakes the runner of the queued jobs.
     pub(crate) jobs_wake: Arc<tokio::sync::Notify>,
-    /// Held while a session is stepped: by receiving while it decrypts an envelope, and by each
-    /// send until it is sent. A send and a decryption at once would both start from the session
-    /// as stored, the later to finish undoing the other's step, and a message would go out with
-    /// a counter already used, which its recipient drops as a duplicate.
-    pub(crate) session_step: Arc<Mutex<()>>,
+    /// The lock this manager and its clones take each session step under: a client that
+    /// changes a session in the store itself (archiving one, say) takes a step too, so that
+    /// it doesn't run into a decryption or a send.
+    pub(crate) session_lock: SessionLock,
 
     /// The account's group credentials, which every groups manager made shares.
     pub(crate) group_credentials: SharedGroupCredentials,
@@ -136,7 +135,7 @@ impl Registered {
             link_preview_client: Default::default(),
             settings: Default::default(),
             jobs_wake: Default::default(),
-            session_step: Default::default(),
+            session_lock: Default::default(),
             group_credentials: Default::default(),
             profile_key: Arc::new(std::sync::RwLock::new(data.profile_key)),
             data: Arc::new(data),
@@ -285,10 +284,18 @@ impl<S: Store> Manager<S, Registered> {
         &self.state.data
     }
 
+    /// The lock this manager and its clones take each session step under: a client that
+    /// changes a session in the store itself (archiving one, say) takes a step too, so that
+    /// it doesn't run into a decryption or a send.
+    pub fn session_lock(&self) -> &SessionLock {
+        &self.state.session_lock
+    }
+
     /// Returns a clone of a cached push service (with credentials).
     ///
-    /// If no service is yet cached, it will create and cache one.
-    fn identified_push_service(&self) -> PushService {
+    /// If no service is yet cached, it will create and cache one. Public for requests presage
+    /// doesn't make itself, such as asking for a sticker pack's upload forms.
+    pub fn identified_push_service(&self) -> PushService {
         self.state.identified_push_service()
     }
 
@@ -454,7 +461,7 @@ impl<S: Store> Manager<S, Registered> {
             .duration_since(UNIX_EPOCH)
             .expect("Time went backwards")
             .as_millis() as u64;
-        let _step = self.state.session_step.lock().await;
+        let _step = self.state.session_lock.step().await;
         message_sender
             .send_message(
                 &recipient,
@@ -755,6 +762,46 @@ impl<S: Store> Manager<S, Registered> {
         Ok(groups_manager)
     }
 
+    /// For editing records without decoding them. `None` until the primary device has sent the
+    /// account entropy pool.
+    pub async fn storage_access(
+        &self,
+    ) -> Result<
+        Option<(
+            libsignal_service::push_service::PushService,
+            libsignal_service::master_key::StorageServiceKey,
+        )>,
+        Error<S::Error>,
+    > {
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        Ok(Some((
+            self.identified_push_service(),
+            StorageServiceKey::from_master_key(&master_key),
+        )))
+    }
+
+    /// `None` until the primary device has sent the account entropy pool.
+    pub async fn storage_service(
+        &self,
+    ) -> Result<Option<libsignal_service::StorageService>, Error<S::Error>> {
+        let Some(pool) = self.account_entropy_pool().await? else {
+            return Ok(None);
+        };
+        use libsignal_service::master_key::{MasterKey, StorageServiceKey};
+        // The SVR key is the account's master key.
+        let master_key =
+            MasterKey::from_slice(&pool.derive_svr_key()).expect("master keys have 32 bytes");
+        let key = StorageServiceKey::from_master_key(&master_key);
+        let service =
+            libsignal_service::StorageService::new(self.identified_push_service(), key).await?;
+        Ok(Some(service))
+    }
+
     /// Syncs the account settings, contacts and groups from the storage service.
     ///
     /// Also runs after linking, and whenever another device reports a storage service change.
@@ -868,7 +915,7 @@ impl<S: Store> Manager<S, Registered> {
             .await?;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
-        let step = self.state.session_step.lock().await;
+        let step = self.state.session_lock.step().await;
         sender
             .send_message(
                 &recipient,
@@ -1629,6 +1676,240 @@ impl<S: Store> Manager<S, Registered> {
             .ok_or(Error::UnknownGroup)
     }
 
+    /// Brings the stored group up to date from the server's log of its changes, as Signal's
+    /// apps do when its chat opens: what changed since the stored revision, if anything (a
+    /// request to join, say, which nobody tells the admins of). Returns those changes, oldest
+    /// first; fetches the group whole if none is stored or the log can't be read.
+    pub async fn update_group(
+        &mut self,
+        master_key: &[u8; 32],
+    ) -> Result<Vec<MissedGroupChange>, Error<S::Error>> {
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        update_group(&self.store, &mut groups_manager, master_key, u32::MAX, None).await
+    }
+
+    /// [`Self::send_message_to_group`]'s sends with our sender key, as Signal's apps send to a
+    /// group: the key to whichever of the members' devices lack it, then the message, encrypted
+    /// once, in one request. None if it can't go so (a member without an access key, fewer than
+    /// two members, a refusal): then it goes to each member in turn.
+    ///
+    /// The key is made anew when someone it was shared with is no longer a member, and after
+    /// [`SENDER_KEY_MAX_AGE`].
+    pub(super) async fn send_with_sender_key(
+        &mut self,
+        sender: &mut MessageSender<S::AciStore>,
+        master_key: [u8; 32],
+        group_id: Option<&[u8]>,
+        recipients: &[(ServiceId, Option<UnidentifiedAccess>, bool)],
+        content_body: &ContentBody,
+        timestamp: u64,
+    ) -> Option<Vec<SendMessageResult>> {
+        const ATTEMPTS: usize = 3;
+
+        let recipients: Vec<(ServiceId, UnidentifiedAccess)> = recipients
+            .iter()
+            .map(|(recipient, access, _)| Some((*recipient, access.clone()?)))
+            .collect::<Option<_>>()?;
+        if recipients.len() < 2 {
+            return None;
+        }
+        let members: std::collections::HashSet<ServiceId> =
+            recipients.iter().map(|(recipient, _)| *recipient).collect();
+        let now = Self::now();
+        let key = match self.current_sender_key(master_key, &members, now).await {
+            Ok(key) => key,
+            Err(error) => {
+                warn!(%error, "no sender key for the group; to each member instead");
+                return None;
+            }
+        };
+        let distribution_id = key.distribution_id;
+        let distribution = match sender
+            .sender_key_distribution_message(distribution_id)
+            .await
+        {
+            Ok(distribution) => distribution,
+            Err(error) => {
+                warn!(%error, "no sender key distribution; to each member instead");
+                return None;
+            }
+        };
+        for _ in 0..ATTEMPTS {
+            let shared = self.store.sender_key_shared(distribution_id).await.ok()?;
+            for (recipient, access) in &recipients {
+                let has_it = |devices: &[(DeviceId, u32)]| {
+                    devices.iter().all(|(device, registration_id)| {
+                        shared.contains(&SharedDevice {
+                            service_id: *recipient,
+                            device_id: (*device).into(),
+                            registration_id: *registration_id,
+                        })
+                    })
+                };
+                let devices = sender.sender_key_devices(*recipient).await.ok()?;
+                if has_it(&devices) {
+                    continue;
+                }
+                match sender
+                    .send_sender_key_distribution(
+                        *recipient,
+                        Some(access),
+                        &distribution,
+                        now,
+                        content_body.urgent(),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    // Not registered: the send says so too.
+                    Err(MessageSenderError::NotFound { .. }) => continue,
+                    Err(error) => {
+                        warn!(%error, "failed to send our sender key; to each member instead");
+                        return None;
+                    }
+                }
+                // Its devices as the send left them: it mends what the server says changed.
+                let devices: Vec<SharedDevice> = sender
+                    .sender_key_devices(*recipient)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .map(|(device, registration_id)| SharedDevice {
+                        service_id: *recipient,
+                        device_id: device.into(),
+                        registration_id,
+                    })
+                    .collect();
+                self.store
+                    .share_sender_key(distribution_id, &devices)
+                    .await
+                    .ok()?;
+            }
+            match sender
+                .send_with_sender_key(
+                    distribution_id,
+                    group_id,
+                    &recipients,
+                    content_body,
+                    timestamp,
+                    matches!(content_body, ContentBody::TypingMessage(_)),
+                    content_body.urgent(),
+                )
+                .await
+            {
+                Ok(results) => return Some(results),
+                Err(MessageSenderError::SenderKeyDevicesChanged) => {
+                    debug!("a member's devices changed; sending again");
+                }
+                Err(error) => {
+                    warn!(%error, "failed to send with our sender key; to each member instead");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Sends `story` to `recipients` as a story to the story list `list` (My Story, all zeros,
+    /// or one of the account's own; its 16-byte id), as Signal's apps do: encrypted once with
+    /// our sender key for the list and sealed for every device in one request
+    /// (`PUT /v1/messages/multi_recipient?story=true`), without a group id; to each recipient
+    /// on their own where that can't be done (fewer than two, or the sender key fails).
+    ///
+    /// The list's sender key is kept and renewed as a group's is: anew once someone it was
+    /// shared with is no longer among `recipients`, so they can't read what follows. It is
+    /// stored under the list's id padded to a group key's length with `STORY_LIST_KEY`, which
+    /// no group's master key is.
+    ///
+    /// Our other devices aren't told: the caller sends them a sync naming the list. Returns a
+    /// result per recipient, in their order.
+    pub async fn send_story_to_list(
+        &mut self,
+        list: [u8; 16],
+        recipients: &[ServiceId],
+        story: StoryMessage,
+        timestamp: u64,
+    ) -> Result<Vec<SendMessageResult>, Error<S::Error>> {
+        const STORY_LIST_KEY: &[u8; 16] = b"story list key\0\0";
+        let content_body = ContentBody::StoryMessage(story);
+        let sender_certificate = self.sender_certificate().await?;
+        let mut sealed = Vec::new();
+        for recipient in recipients {
+            // A story needs no access key (the server checks none), but one of theirs does no
+            // harm where it is known.
+            let access = self
+                .store
+                .profile_key(recipient)
+                .await?
+                .map(|profile_key| UnidentifiedAccess {
+                    key: profile_key.derive_access_key().to_vec(),
+                    certificate: sender_certificate.clone(),
+                })
+                .or_else(|| story_access(&content_body, &sender_certificate));
+            sealed.push((*recipient, access, false));
+        }
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&list);
+        key[16..].copy_from_slice(STORY_LIST_KEY);
+        let mut sender = self.new_message_sender().await?;
+        if let Some(results) = self
+            .send_with_sender_key(&mut sender, key, None, &sealed, &content_body, timestamp)
+            .await
+        {
+            info!(
+                recipients = sealed.len(),
+                "sent a story to a story list in one request, with its sender key"
+            );
+            return Ok(results);
+        }
+        info!(
+            recipients = sealed.len(),
+            "sending a story to a story list to each recipient"
+        );
+        Ok(sender
+            .send_message_to_group(&sealed, content_body, timestamp, false)
+            .await)
+    }
+
+    /// Makes the group's sender key anew: the next message to the group hands it to every
+    /// member's devices again. For when one of them couldn't decrypt a message sent with it (a
+    /// retry receipt without a ratchet key), lacking the key.
+    pub async fn renew_sender_key(&self, master_key: &[u8; 32]) -> Result<(), Error<S::Error>> {
+        let key = GroupSenderKey {
+            distribution_id: random_uuid(),
+            created_at: Self::now(),
+        };
+        self.store.save_group_sender_key(*master_key, key).await?;
+        Ok(())
+    }
+
+    /// The group's sender key, made anew if there is none, if it is older than
+    /// [`SENDER_KEY_MAX_AGE`], or if someone it was shared with is no longer among `members`.
+    async fn current_sender_key(
+        &mut self,
+        master_key: [u8; 32],
+        members: &std::collections::HashSet<ServiceId>,
+        now: u64,
+    ) -> Result<GroupSenderKey, S::Error> {
+        if let Some(key) = self.store.group_sender_key(master_key).await? {
+            let young = now.saturating_sub(key.created_at) < SENDER_KEY_MAX_AGE;
+            let shared = self.store.sender_key_shared(key.distribution_id).await?;
+            let gone = shared
+                .iter()
+                .any(|device| !members.contains(&device.service_id));
+            if young && !gone {
+                return Ok(key);
+            }
+            debug!(young, gone, "making the group's sender key anew");
+        }
+        let key = GroupSenderKey {
+            distribution_id: random_uuid(),
+            created_at: now,
+        };
+        self.store.save_group_sender_key(master_key, key).await?;
+        Ok(key)
+    }
+
     fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1777,10 +2058,26 @@ impl<S: Store> Manager<S, Registered> {
         }
 
         let online_only = false;
-        let step = self.state.session_step.lock().await;
-        let results = sender
-            .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
-            .await;
+        let lock = self.state.session_lock.clone();
+        let step = lock.step().await;
+        let results = match self
+            .send_with_sender_key(
+                &mut sender,
+                master_key_bytes,
+                None,
+                &recipients,
+                &content_body,
+                timestamp,
+            )
+            .await
+        {
+            Some(results) => results,
+            None => {
+                sender
+                    .send_message_to_group(recipients, content_body.clone(), timestamp, online_only)
+                    .await
+            }
+        };
         drop(step);
 
         // TODO: Handle the NotFound error in the future by removing all sessions to this UUID and marking it as unregistered, not sending any messages to this contact anymore.
@@ -2153,7 +2450,7 @@ impl<S: Store> Manager<S, Registered> {
             return Ok(false);
         }
         let mut message_sender = self.new_message_sender().await?;
-        let step = self.state.session_step.lock().await;
+        let step = self.state.session_lock.step().await;
         message_sender
             .send_sync_message(SyncMessage {
                 viewed: vec![sync_message::Viewed {
@@ -2189,7 +2486,7 @@ impl<S: Store> Manager<S, Registered> {
             ..SyncMessage::with_padding(&mut rand::rng())
         };
         let mut sender = self.new_message_sender().await?;
-        let step = self.state.session_step.lock().await;
+        let step = self.state.session_lock.step().await;
         sender.send_sync_message(sync_message.clone()).await?;
         drop(step);
 
@@ -2715,8 +3012,136 @@ async fn save_unknown_group<S: Store>(
     Ok(())
 }
 
-/// Fetches and saves the group unless it is stored at `revision` already. Fails if fetching does.
+/// Brings the stored group up to `revision`, as Signal's apps do: by `change`, the change a
+/// message carries, if the server signed it and it is the next revision; else by the server's
+/// log of the changes since the stored revision; else, or with nothing stored, by fetching the
+/// group whole. Returns the changes read from the log, oldest first.
 async fn update_group<S: Store>(
+    store: &S,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
+    master_key_bytes: &[u8],
+    revision: u32,
+    change: Option<&[u8]>,
+) -> Result<Vec<MissedGroupChange>, Error<S::Error>> {
+    let master_key: [u8; 32] = master_key_bytes.try_into()?;
+    let stored = match store.group(master_key).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            warn!(%error, "failed to retrieve group from local db");
+            None
+        }
+    };
+    let Some(mut group) = stored else {
+        fetch_group_whole(store, groups_manager, master_key).await;
+        return Ok(Vec::new());
+    };
+    debug!(group_name =% group.title, "loaded group from local db");
+    if group.revision >= revision {
+        return Ok(Vec::new());
+    }
+    let signed = change.and_then(|change| {
+        let context = GroupContextV2 {
+            master_key: Some(master_key.to_vec()),
+            revision: Some(revision),
+            group_change: Some(change.to_vec()),
+        };
+        match groups_manager.decrypt_group_context(context) {
+            Ok(changes) => changes,
+            Err(error) => {
+                debug!(%error, "a group change that isn't the server's; not applied");
+                None
+            }
+        }
+    });
+    if let Some(changes) = signed {
+        if changes.change_epoch <= HIGHEST_KNOWN_CHANGE_EPOCH && group.apply(&changes) {
+            debug!(revision = group.revision, "applied the group's change");
+            if let Err(error) = store.save_group(master_key, group).await {
+                error!(%error, "failed to save group");
+            }
+            return Ok(Vec::new());
+        }
+    }
+    let read = groups_manager
+        .fetch_group_changes(&mut rand::rng(), &master_key, group.revision + 1, false)
+        .await;
+    match read {
+        Ok(entries) => {
+            debug!(
+                changes = entries.len(),
+                "read the group's changes from its log"
+            );
+            let latest = entries.iter().rev().find_map(|entry| entry.group.clone());
+            if let Some(latest) = latest {
+                if let Err(error) = store.save_group(master_key, latest).await {
+                    error!(%error, "failed to save group");
+                }
+            }
+            Ok(entries
+                .into_iter()
+                .filter_map(|entry| {
+                    Some(MissedGroupChange {
+                        changes: entry.change?,
+                        signed: entry.signed_change?,
+                    })
+                })
+                .collect())
+        }
+        Err(error) => {
+            warn!(error = %jobs::Causes(&error), "failed to read the group's changes; fetching it whole");
+            fetch_group_whole(store, groups_manager, master_key).await;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// [`fetch_group`], once more if the connection failed: nothing fetches the group again until
+/// its next message, and until then it stays as it was (a member who left, still listed). Not
+/// if the server answered: a refusal (we aren't a member) would be the same again.
+async fn fetch_group_whole<S: Store>(
+    store: &S,
+    groups_manager: &mut GroupsManager<GroupCredentialsCache>,
+    master_key: [u8; 32],
+) {
+    debug!("fetching and saving group");
+    let mut fetched = fetch_group(store, groups_manager, master_key).await;
+    if fetched
+        .as_ref()
+        .is_err_and(|error| matches!(error, Error::ServiceError(error) if transient(error)))
+    {
+        if let Err(error) = &fetched {
+            warn!(error = %jobs::Causes(error), "failed to fetch encrypted group, fetching it again");
+        }
+        fetched = fetch_group(store, groups_manager, master_key).await;
+    }
+    if let Err(error) = fetched {
+        warn!(error = %jobs::Causes(&error), "failed to fetch encrypted group");
+    }
+}
+
+/// Whether `error` is the connection's, not the server's answer: worth sending again.
+fn transient(error: &libsignal_service::prelude::ServiceError) -> bool {
+    matches!(
+        error,
+        libsignal_service::prelude::ServiceError::Http(_)
+            | libsignal_service::prelude::ServiceError::Timeout { .. }
+            | libsignal_service::prelude::ServiceError::IO(_)
+    )
+}
+
+/// A random (version 4) UUID, as Signal's apps make a distribution id.
+fn random_uuid() -> Uuid {
+    const VERSION: u128 = 0xf << 76;
+    const VARIANT: u128 = 0x3 << 62;
+    Uuid::from_u128((rand::random::<u128>() & !VERSION & !VARIANT) | (0x4 << 76) | (0x2 << 62))
+}
+
+/// How long the sender key a group's messages go with is kept. Signal-Desktop takes its age from
+/// remote config (`desktop.senderKeyMaxAge`) and keeps one 90 days at most.
+const SENDER_KEY_MAX_AGE: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Fetches and saves the group unless it is stored at `revision` already. Fails if fetching does.
+async fn fetch_group_at_revision<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<GroupCredentialsCache>,
     master_key_bytes: &[u8],
@@ -2748,7 +3173,7 @@ async fn update_group<S: Store>(
     Ok(store.group(master_key_bytes.try_into()?).await?)
 }
 
-/// As [`update_group`]; a fetch the connection failed is owed as a [`Job`](crate::model::jobs::Job), which fetches the
+/// As [`fetch_group_at_revision`]; a fetch the connection failed is owed as a [`Job`](crate::model::jobs::Job), which fetches the
 /// group while receiving: until then it stays as it was (a member who left, still listed). Not
 /// if the server answered: a refusal (we aren't a member) would be the same again.
 async fn update_group_or_owe<S: Store>(
@@ -2758,7 +3183,7 @@ async fn update_group_or_owe<S: Store>(
     master_key_bytes: &[u8],
     revision: &u32,
 ) -> Result<Option<Group>, Error<S::Error>> {
-    let updated = update_group(store, groups_manager, master_key_bytes, revision).await;
+    let updated = fetch_group_at_revision(store, groups_manager, master_key_bytes, revision).await;
     if let Err(error) = &updated {
         warn!(error = %jobs::Causes(error), "failed to fetch encrypted group");
         if let (true, Ok(master_key)) = (

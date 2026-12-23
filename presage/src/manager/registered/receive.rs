@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::str::FromStr;
 
@@ -23,12 +23,12 @@ use libsignal_service::{
     AccountManager,
 };
 use rand::rng;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, warn};
 
 use self::origin::{Origin, OwnSync};
 use super::{
     data_message_mut, delivery_receipt_timestamp, is_blocked, jobs, register_pre_keys,
-    save_message, set_account_attributes, update_group_or_owe, MessageSender, Registered,
+    save_message, set_account_attributes, update_group, MessageSender, Registered,
     RegistrationType, LONG_TEXT_CONTENT_TYPE,
 };
 use crate::manager::group_credentials::GroupCredentialsCache;
@@ -183,6 +183,8 @@ struct Receiver<S: Store> {
     /// The stories setting the identified websocket was connected with.
     stories: bool,
     jobs: JobsRunner<S>,
+    /// What the jobs and group-log reads bring, before the next envelope is read.
+    pending: VecDeque<Received>,
     /// What the jobs bring.
     background: mpsc::UnboundedReceiver<Received>,
 }
@@ -211,6 +213,7 @@ impl<S: Store> Receiver<S> {
                 told,
                 running: None,
             },
+            pending: VecDeque::new(),
             background,
             manager,
         })
@@ -219,6 +222,9 @@ impl<S: Store> Receiver<S> {
     /// The next thing to tell the client, `None` once the message pipe has ended.
     async fn next(&mut self) -> Option<Received> {
         self.jobs.start();
+        if let Some(received) = self.pending.pop_front() {
+            return Some(received);
+        }
         loop {
             self.reconnect_if_stories_changed().await;
             // What a job brought, or the next envelope.
@@ -271,7 +277,8 @@ impl<S: Store> Receiver<S> {
         let timestamp = envelope.client_timestamp();
         let source_device = envelope.source_device_id();
         // Not while a send steps the same session.
-        let step = self.manager.state.session_step.clone().lock_owned().await;
+        let lock = self.manager.state.session_lock.clone();
+        let step = lock.step().await;
         let opened = match envelope.parse_destination_service_id() {
             None => {
                 warn!("Message has no destination service ID, dropping.");
@@ -511,7 +518,7 @@ impl<S: Store> Receiver<S> {
                 Some(GroupContextV2 {
                     master_key: Some(master_key_bytes),
                     revision: Some(revision),
-                    ..
+                    group_change,
                 }),
             ..
         })
@@ -524,7 +531,7 @@ impl<S: Store> Receiver<S> {
                                 Some(GroupContextV2 {
                                     master_key: Some(master_key_bytes),
                                     revision: Some(revision),
-                                    ..
+                                    group_change,
                                 }),
                             ..
                         }),
@@ -537,24 +544,51 @@ impl<S: Store> Receiver<S> {
                 Some(GroupContextV2 {
                     master_key: Some(master_key_bytes),
                     revision: Some(revision),
-                    ..
+                    group_change,
                 }),
             ..
         }) = &content.body
         {
-            // there's two things to implement: the group metadata (fetched from HTTP API)
-            // and the group changes, which are part of the protobuf messages
-            // this means we kinda need our own internal representation of groups inside of presage?
-            let updated = update_group_or_owe(
+            match update_group(
                 &self.manager.store,
-                &self.manager.state.jobs_wake,
                 &mut self.groups_manager,
                 master_key_bytes,
-                revision,
+                *revision,
+                group_change.as_deref(),
             )
-            .await;
-            if let Ok(group) = updated {
-                trace!(?group, "upserted group");
+            .await
+            {
+                Ok(read) => {
+                    // The message tells of its own change.
+                    let missed: Vec<_> = read
+                        .into_iter()
+                        .filter(|changes| {
+                            group_change.is_none() || changes.changes.version != *revision
+                        })
+                        .collect();
+                    if let (false, Ok(master_key)) = (
+                        missed.is_empty(),
+                        <[u8; 32]>::try_from(master_key_bytes.as_slice()),
+                    ) {
+                        self.pending.push_back(Received::MissedGroupChanges {
+                            master_key,
+                            changes: missed,
+                        });
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "failed to update the group");
+                    if let (true, Ok(master_key)) = (
+                        super::jobs::connection_failed(&error),
+                        <[u8; 32]>::try_from(master_key_bytes.as_slice()),
+                    ) {
+                        self.enqueue(Job::UpdateGroup {
+                            master_key,
+                            revision: *revision,
+                        })
+                        .await;
+                    }
+                }
             }
         }
     }

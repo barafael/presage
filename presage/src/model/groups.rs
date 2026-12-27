@@ -99,22 +99,35 @@ impl Group {
             GroupChange::DeletePendingMember(address) => {
                 self.pending_members.retain(|p| !p.is(address))
             }
-            GroupChange::PromotePendingMember { address, profile_key } => {
-                let ServiceId::Aci(aci) = address else { return false; };
-                let Some(role) = self.take_pending(address) else { return false; };
+            GroupChange::PromotePendingMember {
+                address,
+                profile_key,
+            } => {
+                let ServiceId::Aci(aci) = address else {
+                    return false;
+                };
+                let Some(role) = self.take_pending(address) else {
+                    return false;
+                };
                 self.join(*aci, role, *profile_key, version);
             }
             GroupChange::PromotePendingPniAciMemberProfileKey(promoted) => {
-                let Some(role) = self.take_pending(&ServiceId::from(promoted.pni)) else { return false; };
+                let Some(role) = self.take_pending(&ServiceId::from(promoted.pni)) else {
+                    return false;
+                };
                 self.join(promoted.aci, role, promoted.profile_key, version);
             }
             GroupChange::NewRequestingMember(requesting) => {
                 self.requesting_members.retain(|r| r.aci != requesting.aci);
                 self.requesting_members.push(requesting.clone().into());
             }
-            GroupChange::DeleteRequestingMember(aci) => self.requesting_members.retain(|r| r.aci != *aci),
+            GroupChange::DeleteRequestingMember(aci) => {
+                self.requesting_members.retain(|r| r.aci != *aci)
+            }
             GroupChange::PromoteRequestingMember { aci, role } => {
-                let Some(index) = self.requesting_members.iter().position(|r| r.aci == *aci) else { return false; };
+                let Some(index) = self.requesting_members.iter().position(|r| r.aci == *aci) else {
+                    return false;
+                };
                 let requesting = self.requesting_members.remove(index);
                 self.join(*aci, *role, requesting.profile_key, version);
             }
@@ -142,8 +155,14 @@ impl Group {
                 Some(control) => control.member_label = *access,
                 None => return false,
             },
-            GroupChange::MemberLabel { user_id, label_emoji, label_string } => {
-                let ServiceId::Aci(aci) = user_id else { return false; };
+            GroupChange::MemberLabel {
+                user_id,
+                label_emoji,
+                label_string,
+            } => {
+                let ServiceId::Aci(aci) = user_id else {
+                    return false;
+                };
                 match self.member(aci) {
                     Some(member) => {
                         member.label = label_string.clone();
@@ -183,7 +202,8 @@ impl Group {
     fn forget(&mut self, address: &ServiceId) {
         self.members.retain(|m| ServiceId::from(m.aci) != *address);
         self.pending_members.retain(|p| !p.is(address));
-        self.requesting_members.retain(|r| ServiceId::from(r.aci) != *address);
+        self.requesting_members
+            .retain(|r| ServiceId::from(r.aci) != *address);
     }
 }
 
@@ -314,4 +334,136 @@ pub struct SharedDevice {
     pub service_id: ServiceId,
     pub device_id: u32,
     pub registration_id: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use libsignal_service::groups_v2::{self, AccessRequired, GroupChange, GroupChanges, Role};
+    use libsignal_service::prelude::ProfileKey;
+    use libsignal_service::protocol::Aci;
+
+    use super::{AccessControl, Group, Member, RequestingMember};
+
+    fn aci(n: u8) -> Aci {
+        Aci::from_uuid_bytes([n; 16])
+    }
+
+    fn key(n: u8) -> ProfileKey {
+        ProfileKey::create([n; 32])
+    }
+
+    fn group() -> Group {
+        Group {
+            title: "before".to_owned(),
+            avatar: String::new(),
+            disappearing_messages_timer: None,
+            access_control: Some(AccessControl {
+                attributes: AccessRequired::Member,
+                members: AccessRequired::Member,
+                add_from_invite_link: AccessRequired::Unsatisfiable,
+                member_label: AccessRequired::Member,
+            }),
+            revision: 4,
+            members: vec![Member {
+                aci: aci(1),
+                role: Role::Administrator,
+                profile_key: key(1),
+                joined_at_revision: 0,
+                label: None,
+                label_emoji: None,
+            }],
+            pending_members: Vec::new(),
+            requesting_members: vec![RequestingMember {
+                aci: aci(3),
+                profile_key: key(3),
+                timestamp: 1,
+            }],
+            invite_link_password: Vec::new(),
+            description: None,
+            announcements_only: false,
+            terminated: false,
+        }
+    }
+
+    fn changes(version: u32, changes: Vec<GroupChange>) -> GroupChanges {
+        GroupChanges {
+            group_id: [0; 32],
+            editor: aci(1),
+            version,
+            changes,
+            change_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn the_next_revision_applies() {
+        let mut group = group();
+        let applied = group.apply(&changes(
+            5,
+            vec![
+                GroupChange::Title("after".to_owned()),
+                GroupChange::NewMember(groups_v2::Member {
+                    aci: aci(2),
+                    role: Role::Default,
+                    profile_key: key(2),
+                    joined_at_version: 5,
+                    label: None,
+                    label_emoji: None,
+                }),
+                GroupChange::PromoteRequestingMember {
+                    aci: aci(3),
+                    role: Role::Default,
+                },
+                GroupChange::ModifyMemberRole {
+                    aci: aci(2),
+                    role: Role::Administrator,
+                },
+                GroupChange::InviteLinkAccess(AccessRequired::Administrator),
+                GroupChange::InviteLinkPassword("AQID".to_owned()),
+                GroupChange::DeleteMember(aci(1)),
+            ],
+        ));
+        assert!(applied);
+        assert_eq!(group.revision, 5);
+        assert_eq!(group.title, "after");
+        let members: Vec<_> = group.members.iter().map(|m| (m.aci, m.role)).collect();
+        assert_eq!(
+            members,
+            [(aci(2), Role::Administrator), (aci(3), Role::Default)]
+        );
+        assert_eq!(group.members[1].profile_key.bytes, key(3).bytes);
+        assert_eq!(group.members[1].joined_at_revision, 5);
+        assert!(group.requesting_members.is_empty());
+        assert_eq!(group.invite_link_password, [1, 2, 3]);
+        assert!(group.invite_link([0; 32]).is_some());
+    }
+
+    #[test]
+    fn a_change_that_does_not_fit_leaves_the_group_as_it_was() {
+        let mut group = group();
+        // Not the next revision.
+        assert!(!group.apply(&changes(6, vec![GroupChange::Title("after".to_owned())])));
+        // About someone who isn't a member: the copy here is off.
+        assert!(!group.apply(&changes(
+            5,
+            vec![
+                GroupChange::Title("after".to_owned()),
+                GroupChange::ModifyMemberRole {
+                    aci: aci(9),
+                    role: Role::Administrator,
+                },
+            ],
+        )));
+        assert_eq!(group.revision, 4);
+        assert_eq!(group.title, "before");
+    }
+
+    #[test]
+    fn announcements_only_and_ending_are_kept() {
+        let mut group = group();
+        assert!(group.apply(&changes(5, vec![GroupChange::AnnouncementOnly(true)])));
+        assert!(group.announcements_only && !group.terminated);
+        assert!(group.apply(&changes(6, vec![GroupChange::TerminateGroup])));
+        assert!(group.terminated);
+    }
 }

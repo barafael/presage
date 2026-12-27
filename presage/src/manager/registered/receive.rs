@@ -6,7 +6,7 @@ use futures::channel::mpsc;
 use futures::future::{self, Either};
 use futures::{FutureExt, Stream, StreamExt};
 use libsignal_service::{
-    cipher::{ServiceCipher, SealedSenderDecryptionError},
+    cipher::{SealedSenderDecryptionError, ServiceCipher},
     content::{sync_message::request::Type as RequestType, Content, ContentBody},
     envelope::Envelope,
     groups_v2::GroupsManager,
@@ -48,7 +48,9 @@ pub struct ReceiveOptions {
 
 impl Default for ReceiveOptions {
     fn default() -> Self {
-        Self { delivery_receipts: true }
+        Self {
+            delivery_receipts: true,
+        }
     }
 }
 
@@ -100,14 +102,13 @@ impl<S: Store> Manager<S, Registered> {
         // This is necessary because in this context, we can't do the classic tokio::spawn with a
         // oneshot::channel() or CancellationToken because of !Send constraints in the Store.
         let refresh_registration_task = async move {
-            if let Err(error) =
-                set_account_attributes(
-                    &mut account_manager,
-                    &store_inner,
-                    &registration_data_inner,
-                    registration_type,
-                )
-                .await
+            if let Err(error) = set_account_attributes(
+                &mut account_manager,
+                &store_inner,
+                &registration_data_inner,
+                registration_type,
+            )
+            .await
             {
                 error!(%error, "failed to set account attributes, this is problematic and should never happen!");
             }
@@ -209,7 +210,10 @@ struct Receiver<S: Store> {
 /// What an envelope held.
 enum Opened {
     /// Decrypted, and kept as `id` until handled.
-    Content { id: u64, content: Box<Content> },
+    Content {
+        id: u64,
+        content: Box<Content>,
+    },
     Failed(Received),
     Nothing,
 }
@@ -336,11 +340,8 @@ impl<S: Store> Receiver<S> {
                         // Nothing to do until the pipe brings something: what was handled
                         // needn't wait for the next batch to be forgotten.
                         self.forget_handled().await;
-                        match future::select(
-                            self.background.next(),
-                            self.encrypted_messages.next(),
-                        )
-                        .await
+                        match future::select(self.background.next(), self.encrypted_messages.next())
+                            .await
                         {
                             Either::Left((Some(received), _)) => return Some(received),
                             Either::Left((None, incoming)) => incoming.await,
@@ -607,12 +608,18 @@ impl<S: Store> Receiver<S> {
 
         super::note_pni_signature(&self.manager.state.pni_signature_to, &content);
 
-        Some(Received::Content { content: Box::new(content), kept })
+        Some(Received::Content {
+            content: Box::new(content),
+            kept,
+        })
     }
 
     /// What only our own devices may ask.
     async fn handle_sync(&mut self, sync: OwnSync<'_>) {
-        for job in jobs_of(&sync, self.manager.registration_type() == RegistrationType::Primary) {
+        for job in jobs_of(
+            &sync,
+            self.manager.registration_type() == RegistrationType::Primary,
+        ) {
             self.enqueue(job).await;
         }
 

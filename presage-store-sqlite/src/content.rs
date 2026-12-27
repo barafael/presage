@@ -421,6 +421,8 @@ impl ContentsStore for SqliteStore {
         let params = params.into();
         let (group_master_key, recipient_id) = thread.unzip();
 
+        // The range as the first and last time in it, so that the thread's messages are found
+        // by their time rather than all tested.
         let first = match params.range.start_bound() {
             Bound::Included(&ts) => to_sql_ts(ts),
             Bound::Excluded(&ts) => to_sql_ts(ts).saturating_add(1),
@@ -432,6 +434,9 @@ impl ContentsStore for SqliteStore {
             Bound::Unbounded => i64::MAX,
         };
 
+        // A limited page holds all the messages at its last timestamp, more than `limit` if
+        // several share it: a following page starts past that timestamp, and two senders'
+        // messages at one millisecond are both kept.
         let rows = match (params.limit, params.order) {
             (Some(0), _) => Vec::new(),
             _ if first > last => Vec::new(),
@@ -480,7 +485,7 @@ impl ContentsStore for SqliteStore {
             WHERE thread_id = (
                 SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
                 AND ts BETWEEN ?3 AND ?4
-            ORDER BY ts ASC, sender_service_id ASC"#,
+            ORDER BY ts ASC, sender_service_id"#,
                     group_master_key,
                     recipient_id,
                     first,
@@ -490,7 +495,7 @@ impl ContentsStore for SqliteStore {
                 .await?
             }
             (Some(limit), MessageIterationOrder::TimestampDescending) => {
-                let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+                let offset = i64::try_from(limit - 1).unwrap_or(i64::MAX);
                 query_as!(
                     SqlMessage,
                     r#"SELECT
@@ -508,19 +513,26 @@ impl ContentsStore for SqliteStore {
             WHERE thread_id = (
                 SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
                 AND ts BETWEEN ?3 AND ?4
-            ORDER BY ts DESC, sender_service_id DESC
-            LIMIT ?5"#,
+                AND ts >= coalesce((
+                    SELECT ts FROM thread_messages
+                    WHERE thread_id = (
+                        SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                        AND ts BETWEEN ?3 AND ?4
+                    ORDER BY ts DESC
+                    LIMIT 1 OFFSET ?5
+                ), ?3)
+            ORDER BY ts DESC, sender_service_id DESC"#,
                     group_master_key,
                     recipient_id,
                     first,
                     last,
-                    limit
+                    offset
                 )
                 .fetch_all(&self.db)
                 .await?
             }
             (Some(limit), MessageIterationOrder::TimestampAscending) => {
-                let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+                let offset = i64::try_from(limit - 1).unwrap_or(i64::MAX);
                 query_as!(
                     SqlMessage,
                     r#"SELECT
@@ -538,13 +550,20 @@ impl ContentsStore for SqliteStore {
             WHERE thread_id = (
                 SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
                 AND ts BETWEEN ?3 AND ?4
-            ORDER BY ts ASC, sender_service_id ASC
-            LIMIT ?5"#,
+                AND ts <= coalesce((
+                    SELECT ts FROM thread_messages
+                    WHERE thread_id = (
+                        SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+                        AND ts BETWEEN ?3 AND ?4
+                    ORDER BY ts ASC
+                    LIMIT 1 OFFSET ?5
+                ), ?4)
+            ORDER BY ts ASC, sender_service_id"#,
                     group_master_key,
                     recipient_id,
                     first,
                     last,
-                    limit
+                    offset
                 )
                 .fetch_all(&self.db)
                 .await?
@@ -723,7 +742,7 @@ impl ContentsStore for SqliteStore {
             .await?;
         }
         query!(
-            "INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             master_key,
             g.title,
             g.revision,
@@ -735,6 +754,8 @@ impl ContentsStore for SqliteStore {
             g.pending_members,
             g.requesting_members,
             g.disappearing_messages_timer,
+            g.announcements_only,
+            g.terminated,
         )
         .execute(&mut *transaction)
         .await?;
@@ -972,7 +993,9 @@ impl ContentsStore for SqliteStore {
                 members AS "members: _",
                 pending_members AS "pending_members: _",
                 requesting_members AS "requesting_members: _",
-                disappearing_messages_timer
+                disappearing_messages_timer,
+                announcements_only AS "announcements_only: bool",
+                terminated AS "terminated: bool"
             FROM groups"#,
         )
         .fetch_all(&self.db)
@@ -998,7 +1021,9 @@ impl ContentsStore for SqliteStore {
                 members AS "members: _",
                 pending_members AS "pending_members: _",
                 requesting_members AS "requesting_members: _",
-                disappearing_messages_timer
+                disappearing_messages_timer,
+                announcements_only AS "announcements_only: bool",
+                terminated AS "terminated: bool"
             FROM groups
             WHERE master_key = ?
             LIMIT 1"#,
@@ -1533,7 +1558,14 @@ mod test {
             terminated: false,
         };
         assert!(store.profile_key(&aci.into()).await?.is_none());
+        let group = Group {
+            announcements_only: true,
+            terminated: true,
+            ..group
+        };
         store.save_group([2u8; 32], group).await?;
+        let saved = store.group([2u8; 32]).await?.expect("the group");
+        assert!(saved.announcements_only && saved.terminated);
         let kept = store
             .profile_key(&aci.into())
             .await?

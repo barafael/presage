@@ -1,9 +1,10 @@
-use crate::manager::Kept;
 use libsignal_service::{
     prelude::Content,
     proto::DecryptionErrorMessage,
     protocol::{DeviceId, ServiceId, SignalProtocolError},
 };
+
+use crate::manager::Kept;
 
 #[derive(Debug)]
 pub enum Received {
@@ -11,8 +12,10 @@ pub enum Received {
     /// once you're done synchronizing all pending messages for this registered client.
     QueueEmpty,
 
-    /// Failed to decrypt a message; `sender_device` and `timestamp` name it as a retry receipt
-    /// does. A session reset may fix it, unless the error is [`SignalProtocolError::DuplicatedMessage`].
+    /// Failed to decrypt a message from the specified service ID; `error` says why.
+    /// A session reset with the contact may fix this, unless the error is
+    /// [`SignalProtocolError::DuplicatedMessage`]: a message delivered again, already handled.
+    /// `sender_device` and `timestamp` (the envelope's) name the message, as a retry receipt does.
     DecryptionError {
         sender: ServiceId,
         sender_device: DeviceId,
@@ -33,11 +36,12 @@ pub enum Received {
 
     /// A sticker pack installed on another device (announced in a sync message, which comes as
     /// [`Received::Content`] first) has been downloaded and stored: it can be listed now.
-    StickerPackInstalled {
-        pack_id: Vec<u8>,
-    },
+    StickerPackInstalled { pack_id: Vec<u8> },
 
-    /// Changes to a group that no message told of, oldest first.
+    /// Changes to a group that no message told of, oldest first: read from the server's log
+    /// when a message showed the group further on than the stored copy, which is up to date
+    /// with them now. Comes before that message; the change the message carries, if any, isn't
+    /// among them.
     MissedGroupChanges {
         master_key: [u8; 32],
         changes: Vec<MissedGroupChange>,
@@ -48,5 +52,7 @@ pub enum Received {
 #[derive(Debug, Clone)]
 pub struct MissedGroupChange {
     pub changes: libsignal_service::groups_v2::GroupChanges,
+    /// As the server signed it, encrypted: what a message telling of it would have carried in
+    /// its [`GroupContextV2`](libsignal_service::proto::GroupContextV2).
     pub signed: libsignal_service::proto::GroupChange,
 }

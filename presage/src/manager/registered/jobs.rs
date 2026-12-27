@@ -21,8 +21,8 @@ use libsignal_service::{ProfileManagerError, StorageServiceError};
 use tracing::{debug, error, warn};
 
 use super::{
-    blocked_sync_message, download_sticker_pack, fetch_group_at_revision, save_contact_from_profile,
-    Registered,
+    blocked_sync_message, download_sticker_pack, fetch_group_at_revision,
+    save_contact_from_profile, Registered,
 };
 use crate::model::jobs::{backoff, Job, QueuedJob};
 use crate::model::messages::Received;
@@ -71,7 +71,8 @@ impl<S: Store> Manager<S, Registered> {
                 revision,
             } => {
                 let mut groups_manager = Box::pin(self.groups_manager()).await?;
-                fetch_group_at_revision(&self.store, &mut groups_manager, master_key, revision).await?;
+                fetch_group_at_revision(&self.store, &mut groups_manager, master_key, revision)
+                    .await?;
                 Ok(Vec::new())
             }
             Job::InstallStickerPack { pack_id, pack_key } => {

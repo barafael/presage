@@ -2,8 +2,8 @@
 
 mod account_keys;
 mod confirmation;
-mod keep;
 mod group_credentials;
+mod keep;
 mod linking;
 mod registered;
 mod registration;

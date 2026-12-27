@@ -5,7 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{TimeDelta, TimeZone, Utc};
 use futures::{future, AsyncReadExt};
 use libsignal_service::libsignal_account_keys::AccountEntropyPool;
-use libsignal_service::{pre_keys::PreKeysStore, session_lock::SessionLock};
 use libsignal_service::prelude::SessionStoreExt;
 use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
@@ -15,8 +14,7 @@ use libsignal_service::{
     configuration::{Endpoint, ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
-    groups_v2::{
-        decrypt_group, GroupsManager, AccessRequired, GroupInviteLink, GroupJoinInfo, },
+    groups_v2::{decrypt_group, AccessRequired, GroupInviteLink, GroupJoinInfo, GroupsManager},
     messagepipe::ServiceCredentials,
     prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
     profile_cipher::ProfileCipher,
@@ -33,7 +31,9 @@ use libsignal_service::{
         Username,
     },
     provisioning::ProvisioningError,
-    push_service::{HIGHEST_KNOWN_CHANGE_EPOCH, HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{
+        HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID, HIGHEST_KNOWN_CHANGE_EPOCH,
+    },
     sender::{AttachmentSpec, AttachmentUploadError, SendMessageResult},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
@@ -51,6 +51,7 @@ use libsignal_service::{
     },
     AccountManager, Profile, ServiceIdExt,
 };
+use libsignal_service::{pre_keys::PreKeysStore, session_lock::SessionLock};
 use rand::rng;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -68,7 +69,12 @@ use crate::model::settings::Settings;
 use crate::model::stories::Story;
 use crate::serde::serde_profile_key;
 use crate::store::{ContentsStore, Sticker, StickerPack, StickerPackManifest, Store, Thread};
-use crate::{manager::Kept, model::groups::{Group, GroupSenderKey, SharedDevice}, model::messages::MissedGroupChange, AvatarBytes, Error, Manager};
+use crate::{
+    manager::Kept,
+    model::groups::{Group, GroupSenderKey, SharedDevice},
+    model::messages::MissedGroupChange,
+    AvatarBytes, Error, Manager,
+};
 use libsignal_service::proto::{manifest_record, storage_record};
 use libsignal_service::StorageService;
 
@@ -2077,10 +2083,9 @@ impl<S: Store> Manager<S, Registered> {
 
         let online_only = matches!(content_body, ContentBody::TypingMessage(_));
         let mut sender = self.new_message_sender().await?;
-        let group_id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(
-            master_key_bytes,
-        ))
-        .get_group_identifier();
+        let group_id =
+            GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key_bytes))
+                .get_group_identifier();
         let lock = self.state.session_lock.clone();
         let step = lock.step().await;
         let mut results = match self
@@ -2102,7 +2107,12 @@ impl<S: Store> Manager<S, Registered> {
             }
             None => {
                 sender
-                    .send_message_to_group(recipients.clone(), content_body.clone(), timestamp, online_only)
+                    .send_message_to_group(
+                        recipients.clone(),
+                        content_body.clone(),
+                        timestamp,
+                        online_only,
+                    )
                     .await
             }
         };
@@ -2779,15 +2789,20 @@ impl<S: Store> Manager<S, Registered> {
         match response.status() {
             reqwest::StatusCode::NO_CONTENT => Ok(None),
             reqwest::StatusCode::OK => {
-                let body = response.bytes().await.map_err(libsignal_service::prelude::ServiceError::from)?;
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(libsignal_service::prelude::ServiceError::from)?;
                 let archive: TransferArchiveResponse = serde_json::from_slice(&body)?;
                 Ok(Some(archive.into()))
             }
-            status => Err(libsignal_service::prelude::ServiceError::UnhandledResponseCode {
-                status,
-                body: response.text().await.unwrap_or_default(),
-            }
-            .into()),
+            status => Err(
+                libsignal_service::prelude::ServiceError::UnhandledResponseCode {
+                    status,
+                    body: response.text().await.unwrap_or_default(),
+                }
+                .into(),
+            ),
         }
     }
 }
@@ -3578,7 +3593,9 @@ async fn set_account_attributes<S: Store>(
     // key, which are the primary's to set; Signal-Desktop, linked, sends only its capabilities.
     if registration_type == RegistrationType::Secondary {
         trace!("setting device capabilities");
-        account_manager.set_device_capabilities(&capabilities()).await?;
+        account_manager
+            .set_device_capabilities(&capabilities())
+            .await?;
         return Ok(());
     }
 
@@ -3889,7 +3906,6 @@ mod invitation_tests {
     }
 }
 
-
 /// Someone who wrote to our PNI gets our PNI signature with what we send, until their delivery
 /// receipt says they took a message from our ACI, as Signal-Desktop does.
 pub(super) fn note_pni_signature(
@@ -3914,7 +3930,6 @@ pub(super) fn note_pni_signature(
         to.remove(&sender);
     }
 }
-
 
 /// Stories are stored without their sender, and the server checks no access key for them.
 fn story_access(

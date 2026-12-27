@@ -612,7 +612,7 @@ impl<S: Store> Receiver<S> {
 
     /// What only our own devices may ask.
     async fn handle_sync(&mut self, sync: OwnSync<'_>) {
-        for job in jobs_of(&sync) {
+        for job in jobs_of(&sync, self.manager.registration_type() == RegistrationType::Primary) {
             self.enqueue(job).await;
         }
 
@@ -828,10 +828,11 @@ impl<S: Store> Receiver<S> {
 }
 
 /// The work a sync message of ours asks for that is left to a [`Job`].
-fn jobs_of(sync: &OwnSync<'_>) -> Vec<Job> {
+fn jobs_of(sync: &OwnSync<'_>, primary: bool) -> Vec<Job> {
     let mut jobs = Vec::new();
     match &sync.content {
-        Some(SyncContent::Request(request)) => match request.r#type() {
+        // Only the primary answers; Signal's linked devices leave sync requests to it.
+        Some(SyncContent::Request(request)) if primary => match request.r#type() {
             RequestType::Contacts => jobs.push(Job::AnswerContacts),
             RequestType::Keys => jobs.push(Job::AnswerKeys),
             RequestType::Blocked => jobs.push(Job::AnswerBlocked),

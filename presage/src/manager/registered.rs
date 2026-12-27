@@ -2075,22 +2075,31 @@ impl<S: Store> Manager<S, Registered> {
             ));
         }
 
-        let online_only = false;
+        let online_only = matches!(content_body, ContentBody::TypingMessage(_));
         let mut sender = self.new_message_sender().await?;
+        let group_id = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(
+            master_key_bytes,
+        ))
+        .get_group_identifier();
         let lock = self.state.session_lock.clone();
         let step = lock.step().await;
         let mut results = match self
             .send_with_sender_key(
                 &mut sender,
                 master_key_bytes,
-                None,
+                Some(&group_id),
                 &recipients,
                 &content_body,
                 timestamp,
             )
             .await
         {
-            Some(results) => results,
+            Some(results) => {
+                sender
+                    .sync_group_send(&content_body, timestamp, &results, false)
+                    .await;
+                results
+            }
             None => {
                 sender
                     .send_message_to_group(recipients.clone(), content_body.clone(), timestamp, online_only)
@@ -2614,19 +2623,6 @@ impl<S: Store> Manager<S, Registered> {
                 .unidentified_sender_trust_roots,
             ProtocolAddress::new(
                 self.state.data.service_ids.aci().service_id_string(),
-                self.state.device_id(),
-            ),
-        )
-    }
-
-    fn new_service_cipher_pni(&self) -> ServiceCipher<S::PniStore> {
-        ServiceCipher::new(
-            self.store.pni_protocol_store(),
-            self.state
-                .service_configuration()
-                .unidentified_sender_trust_roots,
-            ProtocolAddress::new(
-                self.state.data.service_ids.pni().service_id_string(),
                 self.state.device_id(),
             ),
         )

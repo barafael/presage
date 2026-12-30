@@ -123,7 +123,7 @@ impl Registered {
     }
 
     fn servers(&self) -> SignalServers {
-        self.data.signal_servers
+        self.data.signal_servers.clone()
     }
 
     fn service_configuration(&self) -> ServiceConfiguration {
@@ -2088,7 +2088,7 @@ impl<S: Store> Manager<S, Registered> {
                         .expect("Primary device to always have an account entropy pool"),
                     ephemeral_backup_key: None,
                     media_root_backup_key: None,
-                    read_receipts: None,
+                    read_receipts: Some(self.settings().read_receipts),
                 },
             )
             .await?;

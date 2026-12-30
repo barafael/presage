@@ -1659,4 +1659,81 @@ mod test {
 
         Ok(())
     }
+
+    /// The four queries of `messages`, copied here as `query_as!` takes only literals: each
+    /// finds the thread's messages through `thread_messages_thread_ts_sender`, in its order,
+    /// without sorting them in a temporary table.
+    #[tokio::test]
+    async fn messages_queries_use_the_thread_time_index() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use sqlx::Row as _;
+
+        const COLUMNS: &str = "ts, server_ts, sender_service_id, sender_device_id,
+            destination_service_id, needs_receipt, unidentified_sender, content_body,
+            was_plaintext, pni_verified";
+        const THREAD: &str = "thread_id = (
+            SELECT id FROM threads WHERE group_master_key = ?1 OR recipient_id = ?2)
+            AND ts BETWEEN ?3 AND ?4";
+        let queries = [
+            format!(
+                "SELECT {COLUMNS} FROM thread_messages WHERE {THREAD}
+                ORDER BY ts DESC, sender_service_id DESC"
+            ),
+            format!(
+                "SELECT {COLUMNS} FROM thread_messages WHERE {THREAD}
+                ORDER BY ts ASC, sender_service_id"
+            ),
+            format!(
+                "SELECT {COLUMNS} FROM thread_messages WHERE {THREAD}
+                AND ts >= coalesce((
+                    SELECT ts FROM thread_messages WHERE {THREAD}
+                    ORDER BY ts DESC
+                    LIMIT 1 OFFSET ?5
+                ), ?3)
+                ORDER BY ts DESC, sender_service_id DESC"
+            ),
+            format!(
+                "SELECT {COLUMNS} FROM thread_messages WHERE {THREAD}
+                AND ts <= coalesce((
+                    SELECT ts FROM thread_messages WHERE {THREAD}
+                    ORDER BY ts ASC
+                    LIMIT 1 OFFSET ?5
+                ), ?4)
+                ORDER BY ts ASC, sender_service_id"
+            ),
+        ];
+
+        let store = SqliteStore::open(":memory:", OnNewIdentity::Trust).await?;
+        for sql in queries {
+            // Fixed text, only put together here.
+            let plan: Vec<String> =
+                sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .bind(Option::<Vec<u8>>::None)
+                    .bind(Uuid::from_u128(1))
+                    .bind(0i64)
+                    .bind(1000i64)
+                    .bind(49i64)
+                    .fetch_all(&store.db)
+                    .await?
+                    .into_iter()
+                    .map(|row| row.get::<String, _>(3))
+                    .collect();
+            let on_messages: Vec<_> = plan
+                .iter()
+                .filter(|line| line.contains("thread_messages"))
+                .collect();
+            assert!(!on_messages.is_empty(), "{sql}\n{plan:#?}");
+            assert!(
+                on_messages.iter().all(|line| line
+                    .contains("USING INDEX thread_messages_thread_ts_sender")
+                    || line.contains("USING COVERING INDEX thread_messages_thread_ts_sender")),
+                "{sql}\n{plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                "{sql}\n{plan:#?}"
+            );
+        }
+        Ok(())
+    }
 }
